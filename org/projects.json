@@ -84,6 +84,9 @@
     {"slug": "rufus-sewell", "code": "RUFS", "name": "Rufus Sewell", "icon": "rufus-sewell", "accent": "#7A5C3E",
      "aliases": ["rufus-sewell", "rufus sewell", "rufussewell", "rufus", "nutrition-companion", "nutrition companion"],
      "roots": ["/Users/zero-suminc./projects/clients/RufusSewell"]},
+    {"slug": "apeship-os", "code": "APES", "name": "ApeShip OS", "icon": "apeship-os", "accent": "#1D1D1F",
+     "aliases": ["apeship-os", "apeship os", "apeship", "ape ship", "ape-ship", "os1-her", "os1 apeship", "os1"],
+     "roots": ["/Users/zero-suminc./projects/apeship-os"]},
     {"slug": "_unassigned", "name": "Unassigned", "icon": "unassigned", "accent": "#A1A1AA",
      "aliases": [],
      "roots": []}
