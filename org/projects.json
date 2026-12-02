@@ -71,7 +71,7 @@
      "roots": ["/Users/zero-suminc./projects/clients/lumia-designs"]},
     {"slug": "plant-stager", "code": "PLNT", "name": "Plant Stager", "icon": "plant-stager", "accent": "#3E8E5A",
      "aliases": ["plant-stager", "plant stager", "plant-stager-ios", "plant-stager-site"],
-     "roots": ["/Users/zero-suminc./projects/plant-stager/plant-stager", "/Users/zero-suminc./projects/plant-stager-ios", "/Users/zero-suminc./projects/plant-stager/plant-stager/plant-stager-site"]},
+     "roots": ["/Users/zero-suminc./projects/plant-stager/plant-stager", "/Users/zero-suminc./projects/plant-stager-ios", "/Users/zero-suminc./projects/plant-stager/plant-stager-site"]},
     {"slug": "zs-agent-business", "code": "ZSAB", "name": "ZS Agent Business", "icon": "zs-agent-business", "accent": "#4A6CF7",
      "aliases": ["zs-agent-business", "zs agent business", "agent business"],
      "roots": ["/Users/zero-suminc./projects/zs-agent-business"]},
