@@ -51,7 +51,7 @@ The new engine is live: launchd com.zs.inbox-sweep runs inbox_sweep.py daily at 
 - Design-library session paths: ~/projects/tools/{zs-library,zs-skills,zs-mcp-gateway,dsh-jev-mcp,third-party},
   ~/projects/zs-land, /Volumes/DevinBackUp/fonts/google-fonts, ~/Backups/ (all of it),
   ~/.zshenv agent-shell block, ~/projects/clients/*/DESIGN.md, ~/projects/mm-source-kits,
-  ~/projects/design-captures, ~/projects/prompt-catalog, ~/Library/Fonts.
+  ~/projects/design-research/design-captures, ~/projects/prompt-catalog, ~/Library/Fonts.
   In zs-skills never edit design-persona, ui-ux-buddy, design-contract (5f's branch feat/design-preflight-smoke).
 - ~/.claude/AGENTS.md has open PR #56 (claude-dotfiles, branch docs/agents-paths-zsh).
 - App data, agent histories (~/.claude/projects, ~/.codex, ~/.hermes): no changes.
