@@ -63,6 +63,10 @@ with tempfile.TemporaryDirectory() as td:
 
     touch(desk / "Projects")
     touch(desk / "Inbox")
+    touch(desk / "Test Launcher", text="APP-ALIAS")
+    FLAGGED.add(str(desk / "Test Launcher"))
+    touch(m.STATE_DIR / "desktop-keep/Test Launcher", text="")
+    touch(m.STATE_DIR / "desktop-keep/notes-b.md", text="")
     touch(desk / "old-alias.md", text="ALIAS")
     FLAGGED.add(str(desk / "old-alias.md"))
     os.symlink(str(inbox), str(desk / "link-to-inbox"))
@@ -89,8 +93,11 @@ with tempfile.TemporaryDirectory() as td:
     lines, summary, rc = m.run(use_jev=False, apps_of=apps_of, trasher=fake_trash)
     left = sorted(os.listdir(str(desk)))
     check("exit code 0", rc == 0, "\n".join(lines))
-    check("only Projects, Inbox, the repo and the fresh file stay",
-          left == ["Inbox", "Projects", "fresh.md", "repo"], left)
+    check("a locally pinned alias survives after three days",
+          (desk / "Test Launcher").is_file() and str(desk / "Test Launcher") not in TRASHED)
+    check("a pin does not exempt a regular file", str(desk / "notes-b.md") in TRASHED)
+    check("only the pinned aliases, the repo and the fresh file stay",
+          left == ["Inbox", "Projects", "Test Launcher", "fresh.md", "repo"], left)
     check("alias and symlink trashed", str(desk / "old-alias.md") in TRASHED and str(desk / "link-to-inbox") in TRASHED)
     check("file with an Inbox copy trashed", any("6.29.17" in t for t in TRASHED))
     check("one Desktop twin trashed, one kept",

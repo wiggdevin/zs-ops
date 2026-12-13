@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""desktop_clean.py - keep ~/Desktop down to the Projects and Inbox aliases
+"""desktop_clean.py - preserve the default and locally pinned Desktop aliases
 (launchd com.zs.desktop-clean, every 8 hours).
 
-Every item on the Desktop other than the two aliases is handled in one pass:
+Every other item on the Desktop is handled in one pass:
 
-  1. Aliases and symlinks (pointers, no data of their own) go to the Trash.
+  1. Unpinned aliases and symlinks (pointers, no data of their own) go to the Trash.
   2. Exact duplicates go to the Trash: a file whose bytes (sha256) already exist in ~/Inbox
      or in another Desktop file. One copy always survives.
   3. Installers whose app is already in /Applications go to the Trash (a .dmg is mounted
@@ -311,6 +311,9 @@ def classify(now: float, lines, stamp: str, by_size=None, apps_of=dmg_apps):
         is_dir = e.is_dir(follow_symlinks=False)
         if not is_dir and (rt.alias_matches(e.path, tracked.get(e.path)) or (
                 st.st_size < rt.ALIAS_MAX_BYTES and rt.finder_alias_flag(e.path))):
+            if (STATE_DIR / "desktop-keep" / name).is_file():
+                skips.append({"src": e.path, "reason": "pinned-alias"})
+                continue
             trash.append({"src": e.path, "reason": "alias", "fp": fp,
                           "target": (tracked.get(e.path) or {}).get("target")})
             continue
