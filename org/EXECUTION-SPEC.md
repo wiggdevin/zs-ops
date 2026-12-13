@@ -15,14 +15,16 @@ The new engine is live: launchd com.zs.inbox-sweep runs inbox_sweep.py daily at 
 3. Handoffs modified in the last day stay flat in `handoffs/` (live resume paths); the
    daily job files them once they are >1 day old (was 7 days; shortened 2026-10-13 at Devin's
    request to leave no flat leftovers). Readers search recursively.
-4. Desktop: exactly `Projects` alias, `Inbox` alias, plus the Devin Search desktop bar
-   (app window, not a file). `desktop_clean.py` (launchd `com.zs.desktop-clean`, every 8 hours,
-   Devin's working window) empties the rest, folders included: aliases, exact duplicates and
-   installers whose app is in /Applications go to `~/.Trash` (a rename of the item itself, re-checked just before; the manifest records where each one went);
-   items sharing a leading name token (3+) are consolidated into one bundle; everything else
-   is renamed `YYYY-MM-DD-<project>-<subject>.<ext>` and routed. No Desktop aliases are left
-   any more (Devin, 2026-10-18: "I only want projects in inbox on my desktop"). Git repos and
-   items modified in the last 10 minutes stay.
+4. Every eight hours, `com.zs.desktop-clean` runs `desktop_clean.py`. It keeps the Desktop
+   aliases named `Projects` and `Inbox`. To pin another Finder alias, create an empty file
+   with the alias's exact name in `org/state/desktop-keep/`. Remove that local marker to
+   unpin it. This exception applies only to aliases. The Devin Search desktop bar is an
+   app window. Folders containing `.desktop-keep` and Git repos stay in place.
+   The cleaner moves other aliases, exact duplicates and installers for installed apps to
+   `~/.Trash`. It rechecks each item before moving it and records the destination in the
+   manifest. Ordinary files and folders have a ten-minute grace period. The cleaner groups
+   three or more related items by their leading name token and routes the remaining items
+   under `YYYY-MM-DD-<project>-<subject>.<ext>`.
 5. Desktop design material is IN USE by the design-library session (zero-suminc-5f) and
    registered in ~/projects/tools/zs-library/library.yaml. It moves to a stable home, NOT to
    the drive: `~/projects/design-research/` (study/, design-extra/, desktop-docs/ ...).
