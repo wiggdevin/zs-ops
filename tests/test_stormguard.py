@@ -14,7 +14,7 @@ import stormguard as sg  # noqa: E402
 for k in [k for k in os.environ if k.startswith("ZS_STORMGUARD")]:
     del os.environ[k]
 
-NO_PATH = lambda pid: ""  # noqa: E731
+NO_PATH = lambda pid: "/opt/homebrew/bin/node"  # noqa: E731  (a plain, unprotected binary)
 T3 = "/Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)"
 CLAUDE = "/Users/me/.local/share/claude/versions/2.1.348"
 
@@ -41,7 +41,7 @@ def base():
 
 
 def paths(mapping):
-    return lambda pid: mapping.get(pid, "")
+    return lambda pid: mapping.get(pid, "/opt/homebrew/bin/node")
 
 
 def test_quiet_machine_has_no_storm():
@@ -149,6 +149,27 @@ def test_real_storm_is_stopped():
         except OSError:
             pass
         parent.wait(timeout=5) if parent.poll() is None else None
+
+
+def test_pid_reuse_cycle_in_sample_terminates():
+    procs = merge(base(), {700: P(701), 701: P(700)}, fan(13, 1000, 300))
+    (root, _, pids), = sg.decide(procs, 51, 250, NO_PATH)
+    assert root == 13 and len(pids) == 301
+
+
+def test_unreadable_path_is_protected():
+    assert sg.is_protected("node", "")
+    procs = merge(base(), fan(13, 1000, 300))
+    assert sg.decide(procs, 51, 250, paths({13: "", **{1000 + i: "" for i in range(300)}})) == []
+
+
+def test_refuses_root():
+    real = os.getuid
+    os.getuid = lambda: 0
+    try:
+        assert sg.main([]) == 1
+    finally:
+        os.getuid = real
 
 
 if __name__ == "__main__":

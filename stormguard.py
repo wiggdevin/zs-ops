@@ -12,12 +12,14 @@ The rule (this user's live processes only, read from the kernel with libproc, no
   no child of it has that many on its own. Its tree is stopped. On 2026-12-16 the largest normal
   tree here held 48 processes.
 
-Protected processes are never stopped, and they and everything below them are left out of every
-count, so many agent sessions or browser tabs never add up to a storm:
+Protected processes are never stopped and never counted, and the count stops at them, so many agent
+sessions or browser tabs never add up to a storm. An unprotected tree below a protected one (a
+`next dev` an agent started) is still judged on its own. Protected:
   - this process and its ancestors;
   - any executable inside an .app bundle (Claude, T3 Code, Chrome and its helpers, iTerm2,
     Safari, ego lite ...), except a framework Python.app, which is only an interpreter;
-  - agent CLIs: claude (also as ~/.local/share/claude/versions/<version>), codex, agy, gemini.
+  - agent CLIs: claude (also as ~/.local/share/claude/versions/<version>), codex, agy, gemini;
+  - any process whose executable path cannot be read (an app or CLI updated while running).
 A storm made of protected processes is therefore not caught; that is the price of never killing
 an app or an agent session.
 
@@ -43,6 +45,7 @@ import fcntl
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -154,6 +157,8 @@ def sample():
 # --- the decision (pure apart from `path`) ---
 
 def is_protected(name, path):
+    if not path:
+        return True  # unreadable (binary replaced by an update, or gone): never guess it is safe
     base = os.path.basename(path)
     if APP_EXE.search(path) and not INTERPRETER_APP.search(path):
         return True
@@ -172,15 +177,17 @@ def decide(procs, me, limit, path=path_of):
     for root in procs:
         if root in guarded or root in sizes:
             continue
-        stack = [(root, False)]
+        stack, visiting = [(root, False)], set()
         while stack:
             p, done = stack.pop()
             live = [c for c in kids.get(p, []) if c in procs and c not in guarded]
             if done:
-                sizes[p] = sum(1 + sizes.get(c, 0) for c in live)  # .get: a pid-reuse loop must not crash
-            elif p not in sizes:
+                visiting.discard(p)
+                sizes[p] = sum(1 + sizes.get(c, 0) for c in live)
+            elif p not in sizes and p not in visiting:  # visiting: a pid-reuse cycle in the sample ends here
+                visiting.add(p)
                 stack.append((p, True))
-                stack.extend((c, False) for c in live if c not in sizes)
+                stack.extend((c, False) for c in live if c not in sizes and c not in visiting)
 
     storms = []
     for p, n in sizes.items():
@@ -197,16 +204,20 @@ def decide(procs, me, limit, path=path_of):
     return sorted(storms, key=lambda s: -len(s[2]))
 
 
-def confirmed_targets(storms, procs):
-    """{pid: identity} for pids that still match the sample (same parent and start time)."""
+def confirmed_targets(storms, procs, path=path_of):
+    """{pid: identity} for pids that still match the sample (same parent and start time) both before
+    and after the identity is read, and that have not exec'd into a protected program since."""
     targets = {}
+
+    def same(p):
+        b = bsdinfo(p)
+        return b is not None and (b[0], b[3]) == (procs[p][0], procs[p][2]) and not is_protected(b[2], path(p))
     for _, _, pids in storms:
         for p in pids:
-            b = bsdinfo(p)
-            if b is None or (b[0], b[3]) != (procs[p][0], procs[p][2]):
+            if not same(p):
                 continue
             ident = mg.identity(p)
-            if ident is not None:
+            if ident is not None and same(p):
                 targets[p] = ident
     return targets
 
@@ -227,7 +238,14 @@ def _reap():
     _children[:] = [c for c in _children if c.poll() is None]
 
 
+_last_notify = [0.0]
+NOTIFY_EVERY_S = 60
+
+
 def notify(msg):
+    if time.monotonic() - _last_notify[0] < NOTIFY_EVERY_S or len(_children) > 20:
+        return  # the log keeps every stop; alerts are rate-limited
+    _last_notify[0] = time.monotonic()
     _spawn(["/usr/bin/osascript", "-e", 'display notification "%s" with title "zs-stormguard"'
             % re.sub(r'["\\\r\n]', "'", msg)])
     slack = os.path.expanduser("~/bin/zs-slack")
@@ -248,6 +266,25 @@ def _top_names(procs, pids):
     for p in pids:
         counts[procs[p][1]] = counts.get(procs[p][1], 0) + 1
     return sorted(counts.items(), key=lambda kv: -kv[1])[:3]
+
+
+def _new_children(targets):
+    """{pid: identity} for unprotected children forked by a target since the sample (kernel read, ~1 ms)."""
+    found = {}
+    try:
+        pids = all_pids()
+    except SampleError:
+        return found
+    for p in pids:
+        if p in targets:
+            continue
+        b = bsdinfo(p)
+        if b is None or b[0] not in targets or b[1] != os.getuid() or is_protected(b[2], path_of(p)):
+            continue
+        ident = mg.identity(p)
+        if ident is not None and (bsdinfo(p) or (None,))[0] == b[0]:
+            found[p] = ident
+    return found
 
 
 def run_once(me):
@@ -273,7 +310,7 @@ def run_once(me):
         targets = confirmed_targets(storms, procs)
         if not targets:
             return {"status": "ok", "summary": "storm gone before it could be stopped", "errors": errors}
-        results = mg.stop_all(targets, cfg["grace_s"])  # no rescan: the next pass catches late workers
+        results = mg.stop_all(targets, cfg["grace_s"], refresh=_new_children)
         counts = {}
         for r in results.values():
             counts[r] = counts.get(r, 0) + 1
@@ -302,35 +339,63 @@ def _lock():
 
 def _emit(out):
     out["summary"] = re.sub(r"[^\w .,:()=/+-]", "", out.get("summary", ""))[:300]
-    print(json.dumps(out), flush=True)
+    try:
+        print(json.dumps(out), flush=True)
+    except (OSError, ValueError):
+        pass  # a full or closed log must never take the guard down
+
+
+_stop_requested = [False]
+
+
+def _on_term(signum, frame):
+    _stop_requested[0] = True  # finish the current pass (never leave a tree frozen), then exit
 
 
 def main(argv):
+    loop = "--loop" in argv
+    if os.getuid() == 0:
+        _emit({"status": "error", "summary": "refusing to run as root"})
+        return 1
+    while loop and os.environ.get("ZS_STORMGUARD") == "0":
+        time.sleep(60)  # idle rather than exit: launchd KeepAlive would restart it every 10 s
     if os.environ.get("ZS_STORMGUARD") == "0":
         _emit({"status": "off", "summary": "ZS_STORMGUARD=0"})
         return 0
-    try:
-        lock = _lock()
-    except OSError as e:
-        _emit({"status": "error", "summary": "lock: %s" % e})
-        return 1
-    if lock is None:
+    lock, errors = None, []
+    while True:
+        try:
+            lock = _lock()
+        except OSError as e:
+            errors.append("lock: %s" % e)  # run unlocked rather than not at all
+            break
+        if lock is not None or not loop:
+            break
+        time.sleep(60)  # another loop holds it (a manual run): wait instead of a restart storm
+    if lock is None and not errors:
         _emit({"status": "busy", "summary": "another stormguard is running"})
         return 0
     me = os.getpid()
-    if "--loop" not in argv:
+    if not loop:
         out = run_once(me)
+        out["errors"] = errors + out["errors"]
         _emit(out)
         return 1 if out["status"] == "error" else 0
+    signal.signal(signal.SIGTERM, _on_term)
     last_error = None
-    while True:  # resident: no Python start-up needed when the machine is already drowning
-        out = run_once(me)
+    while not _stop_requested[0]:  # resident: no Python start-up needed when the machine is already drowning
+        try:
+            out = run_once(me)
+        except Exception as e:  # noqa: BLE001  one bad pass must not end the guard
+            out = {"status": "error", "summary": "%s: %s" % (type(e).__name__, e), "errors": []}
         if out["status"] != "ok" or out["errors"]:
             if out["status"] != "error" or out["summary"] != last_error:
                 _emit(out)  # each stop, and each new error once
             last_error = out["summary"] if out["status"] == "error" else None
         _reap()
-        time.sleep(INTERVAL_S)
+        if not _stop_requested[0]:
+            time.sleep(INTERVAL_S)
+    return 0
 
 
 if __name__ == "__main__":
