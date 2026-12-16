@@ -2,19 +2,25 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <!-- Stops a runaway process storm (stormguard.py). Every 10 s; not Background, so it is not
-       throttled when the machine is busy, which is exactly when it has to run. -->
+  <!-- stormguard.py: stops a runaway process storm. Resident (one pass every 5 s), so no Python
+       start-up is needed while the machine is drowning. Interactive, so launchd does not throttle
+       it when the machine is busy, which is exactly when it has to run. -->
   <key>Label</key>
   <string>com.zs.stormguard</string>
   <key>ProgramArguments</key>
   <array>
     <string>/usr/bin/python3</string>
     <string>/Users/zero-suminc./.config/zs-ops/stormguard.py</string>
+    <string>--loop</string>
   </array>
-  <key>StartInterval</key>
-  <integer>10</integer>
   <key>RunAtLoad</key>
   <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
   <key>StandardOutPath</key>
   <string>/Users/zero-suminc./Library/Logs/zs-stormguard.out.log</string>
   <key>StandardErrorPath</key>
@@ -22,7 +28,7 @@
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
 </dict>
 </plist>

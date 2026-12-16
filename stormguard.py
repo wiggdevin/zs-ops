@@ -7,36 +7,40 @@ about 900 to 5,058 in under 77 s, they asked for about 171 GB on this 48 GB Mac,
 out of segments and the kernel panicked at 02:58. memguard stops only test runners, memwatch only
 records, and claude-resource-watch only notifies; their `ps` calls timed out under the load.
 
-What counts as a storm (this user's processes only; one sample, no `ps` fork):
-  tree     the lowest process with more than STORM_PROCS processes below it (no child of it has
-           that many on its own). Its whole tree is stopped. On 2026-12-16 the largest normal
-           tree here held 48 processes.
-  orphans  more than STORM_PROCS processes with the same name whose parent is launchd (pid 1),
-           as when the parent of a storm has died. Those processes and their trees are stopped.
+The rule (this user's live processes only, read from the kernel with libproc, no `ps` fork):
+  A process is a storm root when more than STORM_PROCS of this user's processes sit below it and
+  no child of it has that many on its own. Its tree is stopped. On 2026-12-16 the largest normal
+  tree here held 48 processes.
 
-Never stopped: this process and its ancestors, the main executable of any .app bundle (Claude,
-T3 Code, iTerm2, ChatGPT, ego lite ...), and agent CLIs (claude, codex). When the lowest storm
-process is one of those, its children's trees are stopped instead, never the process itself.
+Protected processes are never stopped, and they and everything below them are left out of every
+count, so many agent sessions or browser tabs never add up to a storm:
+  - this process and its ancestors;
+  - any executable inside an .app bundle (Claude, T3 Code, Chrome and its helpers, iTerm2,
+    Safari, ego lite ...), except a framework Python.app, which is only an interpreter;
+  - agent CLIs: claude (also as ~/.local/share/claude/versions/<version>), codex, agy, gemini.
+A storm made of protected processes is therefore not caught; that is the price of never killing
+an app or an agent session.
 
-Stopping reuses memguard.stop_all: freeze (SIGSTOP), rescan for workers forked meanwhile,
-SIGTERM + SIGCONT, SIGKILL after GRACE_S; a pid whose start time changed is never signalled.
-Each storm is logged to ~/Library/Logs/zs-stormguard.jsonl and shown as a notification.
+Stopping reuses memguard.stop_all (SIGSTOP all, SIGTERM + SIGCONT, SIGKILL after GRACE_S) without
+its rescan. Each pid is checked against the sample (same parent, same start time) before its
+identity is taken, and stop_all checks that identity before every signal. Workers forked after
+the sample are caught on the next pass.
 
-Runs every 10 s from launchd (com.zs.stormguard) on /usr/bin/python3 (3.9), no third-party modules.
+Runs as a resident loop (`--loop`, one pass every INTERVAL_S) under launchd KeepAlive
+(com.zs.stormguard), on /usr/bin/python3 (3.9), no third-party modules. Without `--loop` it makes
+one pass and prints one JSON line. Each stop is logged to ~/Library/Logs/zs-stormguard.jsonl and
+shown as a notification.
 
 Tuning (env):
-  ZS_STORMGUARD_PROCS    processes below one root that make a storm   (default 250)
-  ZS_STORMGUARD_GRACE_S  SIGTERM to SIGKILL, seconds                  (default 3, at most 30)
-  ZS_STORMGUARD_DRY_RUN  1 = decide and log, stop nothing
-  ZS_STORMGUARD=0        turn the guard off
-
-stdout is one JSON line with "status": off, busy, ok, dry_run, stopped, partial or error.
+  ZS_STORMGUARD_PROCS     processes below one root that make a storm, 50..100000   (default 250)
+  ZS_STORMGUARD_GRACE_S   SIGTERM to SIGKILL, seconds, 1..30                         (default 3)
+  ZS_STORMGUARD_DRY_RUN   1 = decide and log, stop nothing
+  ZS_STORMGUARD=0         turn the guard off
 """
 
 import ctypes
 import fcntl
 import json
-import math
 import os
 import re
 import subprocess
@@ -45,39 +49,35 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import memguard as mg  # noqa: E402  (stop_all, identity, ancestors, list_procs fallback)
+import memguard as mg  # noqa: E402  (stop_all, identity, ancestors)
 
 LOG = Path.home() / "Library/Logs/zs-stormguard.jsonl"
 LOCK = Path.home() / "Library/Logs/.zs-stormguard.lock"
 LOG_CAP_BYTES = 2 * 1024 * 1024
-NUMBERS = (("procs", "ZS_STORMGUARD_PROCS", 250.0, 100000), ("grace_s", "ZS_STORMGUARD_GRACE_S", 3.0, 30))
-# A real app's main executable: /Applications, ~/Applications, /System/Applications or CoreServices, one
-# optional folder deep. Not Python.app or other bundles nested in frameworks (Xcode's and Homebrew's python).
-APP_MAIN = re.compile(r"^(?:/System)?(?:/Users/[^/]+)?/(?:Applications|Library/CoreServices)/"
-                      r"(?:[^/]+(?<!\.app)/)?[^/]+\.app/Contents/MacOS/[^/]+$")
-PROTECTED_NAMES = {"claude", "codex", "launchd", "loginwindow"}
+INTERVAL_S = 5
+INTS = (("procs", "ZS_STORMGUARD_PROCS", 250, 50, 100000), ("grace_s", "ZS_STORMGUARD_GRACE_S", 3, 1, 30))
+APP_EXE = re.compile(r"\.app/Contents/MacOS/[^/]+$")
+INTERPRETER_APP = re.compile(r"/Python\.app/Contents/MacOS/")
+AGENT_CLIS = {"claude", "codex", "agy", "gemini"}
+CLAUDE_VERSIONS = "/.local/share/claude/versions/"
 
 
 def config():
     cfg, errors = {}, []
-    for key, env, default, top in NUMBERS:
+    for key, env, default, low, high in INTS:
         raw = os.environ.get(env, "").strip()
-        try:
-            v = float(raw) if raw else default
-        except ValueError:
-            v = float("nan")
-        if not (math.isfinite(v) and 0 < v <= top):
-            errors.append("%s invalid, using %g" % (env, default))
-            v = default
-        cfg[key] = v
+        v = int(raw) if re.fullmatch(r"\d{1,6}", raw or "x") else None
+        if raw and (v is None or not low <= v <= high):
+            errors.append("%s invalid, using %d" % (env, default))
+        cfg[key] = v if (v is not None and low <= v <= high) else default
     cfg["dry_run"] = os.environ.get("ZS_STORMGUARD_DRY_RUN") == "1"
     cfg["errors"] = errors
     return cfg
 
 
-# --- process table straight from the kernel (no fork, works when ps stalls) ---
+# --- process table straight from the kernel ---
 
-class _BsdInfo(ctypes.Structure):  # struct proc_bsdinfo (sys/proc_info.h)
+class _BsdInfo(ctypes.Structure):  # struct proc_bsdinfo (sys/proc_info.h); sizeof 136, checked with clang
     _fields_ = [(n, ctypes.c_uint32) for n in ("flags", "status", "xstatus", "pid", "ppid", "uid", "gid",
                                                 "ruid", "rgid", "svuid", "svgid", "rfu_1")] + \
         [("comm", ctypes.c_char * 16), ("name", ctypes.c_char * 32)] + \
@@ -86,257 +86,252 @@ class _BsdInfo(ctypes.Structure):  # struct proc_bsdinfo (sys/proc_info.h)
 
 
 PROC_PIDTBSDINFO = 3
+PROC_FLAG_INEXIT = 0x4
+SZOMB = 5
 _LIBPROC = mg._LIBPROC
+if _LIBPROC is not None:
+    _LIBPROC.proc_listallpids.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    _LIBPROC.proc_listallpids.restype = ctypes.c_int
+    _LIBPROC.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    _LIBPROC.proc_pidinfo.restype = ctypes.c_int
+    _LIBPROC.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    _LIBPROC.proc_pidpath.restype = ctypes.c_int
+
+
+class SampleError(Exception):
+    pass
 
 
 def path_of(pid):
-    if _LIBPROC is None:
-        return ""
     buf = ctypes.create_string_buffer(4096)
-    n = _LIBPROC.proc_pidpath(int(pid), buf, ctypes.c_uint32(4096))
+    n = _LIBPROC.proc_pidpath(int(pid), buf, 4096) if _LIBPROC is not None else 0
     return buf.value.decode("utf-8", "replace") if n > 0 else ""
 
 
-def kernel_procs():
-    """{pid: (ppid, name)} for this user's live processes; None when libproc is unavailable."""
-    if _LIBPROC is None:
+def bsdinfo(pid):
+    """(ppid, uid, name, start) for a live, not exiting process; None otherwise."""
+    info = _BsdInfo()
+    size = ctypes.sizeof(info)
+    if _LIBPROC.proc_pidinfo(int(pid), PROC_PIDTBSDINFO, 0, ctypes.byref(info), size) != size:
         return None
+    if info.status == SZOMB or info.flags & PROC_FLAG_INEXIT:
+        return None
+    name = (info.name or info.comm).decode("utf-8", "replace")
+    return int(info.ppid), int(info.uid), name, (info.start_tvsec, info.start_tvusec)
+
+
+def all_pids():
+    """Every pid, retrying with a larger buffer when the kernel fills it (a storm forks meanwhile)."""
     n = _LIBPROC.proc_listallpids(None, 0)
     if n <= 0:
-        return None
-    arr = (ctypes.c_int * (n + 512))()
-    n = _LIBPROC.proc_listallpids(arr, ctypes.sizeof(arr))
-    if n <= 0:
-        return None
-    uid, size, out = os.getuid(), ctypes.sizeof(_BsdInfo), {}
-    info = _BsdInfo()
-    for pid in arr[:n]:
-        if pid <= 0:
-            continue
-        if _LIBPROC.proc_pidinfo(pid, PROC_PIDTBSDINFO, ctypes.c_uint64(0), ctypes.byref(info), size) != size:
-            continue  # gone, or another user's process we cannot read
-        if info.uid != uid or info.status == 5:  # SZOMB
-            continue
-        name = (info.name or info.comm).decode("utf-8", "replace")
-        out[int(pid)] = (int(info.ppid), name)
+        raise SampleError("proc_listallpids failed")
+    cap = n * 2 + 1024
+    for _ in range(4):
+        arr = (ctypes.c_int * cap)()
+        got = _LIBPROC.proc_listallpids(arr, ctypes.sizeof(arr))
+        if got <= 0:
+            raise SampleError("proc_listallpids failed")
+        if got < cap:
+            return [p for p in arr[:got] if p > 0]
+        cap *= 2
+    raise SampleError("process list kept growing past %d" % cap)
+
+
+def sample():
+    """{pid: (ppid, name, start)} for this user's live processes."""
+    if _LIBPROC is None:
+        raise SampleError("libproc unavailable")
+    uid, out = os.getuid(), {}
+    for pid in all_pids():
+        b = bsdinfo(pid)
+        if b is not None and b[1] == uid:
+            out[pid] = (b[0], b[2], b[3])
+    if not out:
+        raise SampleError("no processes read")
     return out
 
 
-def list_procs():
-    procs = kernel_procs()
-    if procs:
-        return procs, "libproc"
-    raw = mg.list_procs()  # ps fallback: {pid: (ppid, command)}
-    return {p: (pp, os.path.basename(cmd.split()[0]) if cmd.split() else "?") for p, (pp, cmd) in raw.items()}, "ps"
+# --- the decision (pure apart from `path`) ---
+
+def is_protected(name, path):
+    base = os.path.basename(path)
+    if APP_EXE.search(path) and not INTERPRETER_APP.search(path):
+        return True
+    return name in AGENT_CLIS or base in AGENT_CLIS or CLAUDE_VERSIONS in path
 
 
-# --- the decision (pure) ---
-
-def _children(procs):
+def decide(procs, me, limit, path=path_of):
+    """procs {pid: (ppid, name, ...)}. Returns [(root, name, [pids])]: trees to stop, protected excluded."""
     kids = {}
-    for pid, (ppid, _) in procs.items():
-        kids.setdefault(ppid, []).append(pid)
-    return kids
+    for pid, v in procs.items():
+        kids.setdefault(v[0], []).append(pid)
+    mine = set(mg.ancestors({p: (v[0], "") for p, v in procs.items()}, me)) | {me}
+    guarded = {p for p in procs if p in mine or is_protected(procs[p][1], path(p))}
 
-
-def _subtree(kids, root, skip):
-    out, todo = [], [root]
-    while todo:
-        p = todo.pop()
-        if p in skip or p in out:
-            continue
-        out.append(p)
-        todo.extend(kids.get(p, []))
-    return out
-
-
-def _sizes(procs, kids):
-    """{pid: number of processes below it} for every pid in procs, without recursion."""
-    sizes, order, seen = {}, [], set()
+    sizes = {}  # unprotected processes below each unprotected pid, protected subtrees cut off
     for root in procs:
-        if root in seen:
+        if root in guarded or root in sizes:
             continue
         stack = [(root, False)]
         while stack:
             p, done = stack.pop()
+            live = [c for c in kids.get(p, []) if c in procs and c not in guarded]
             if done:
-                sizes[p] = sum(1 + sizes.get(c, 0) for c in kids.get(p, []) if c in procs)
+                sizes[p] = sum(1 + sizes.get(c, 0) for c in live)  # .get: a pid-reuse loop must not crash
+            elif p not in sizes:
+                stack.append((p, True))
+                stack.extend((c, False) for c in live if c not in sizes)
+
+    storms = []
+    for p, n in sizes.items():
+        if n > limit and not any(sizes.get(c, 0) > limit for c in kids.get(p, [])):
+            tree, todo, seen = [], [p], set()
+            while todo:
+                q = todo.pop()
+                if q in seen or q in guarded or q not in procs:
+                    continue
+                seen.add(q)
+                tree.append(q)
+                todo.extend(kids.get(q, []))
+            storms.append((p, procs[p][1], tree))
+    return sorted(storms, key=lambda s: -len(s[2]))
+
+
+def confirmed_targets(storms, procs):
+    """{pid: identity} for pids that still match the sample (same parent and start time)."""
+    targets = {}
+    for _, _, pids in storms:
+        for p in pids:
+            b = bsdinfo(p)
+            if b is None or (b[0], b[3]) != (procs[p][0], procs[p][2]):
                 continue
-            if p in seen:
-                continue
-            seen.add(p)
-            stack.append((p, True))
-            stack.extend((c, False) for c in kids.get(p, []) if c in procs and c not in seen)
-    return sizes
-
-
-def is_protected(name, path):
-    return bool(APP_MAIN.search(path or "")) or name in PROTECTED_NAMES or \
-        os.path.basename(path or "") in PROTECTED_NAMES
-
-
-def decide(procs, me, limit, path=path_of):
-    """procs {pid: (ppid, name)}. Returns [(root, name, [pids], rule)]. No signals, no I/O but `path`."""
-    kids = _children(procs)
-    mine = set(mg.ancestors({p: (v[0], "") for p, v in procs.items()}, me)) | {me}
-    sizes = _sizes(procs, kids)
-    storms, claimed = [], set()
-
-    def protected(pid):
-        return pid in mine or is_protected(procs[pid][1], path(pid))
-
-    def add(root, rule):
-        pids = _subtree(kids, root, mine | claimed)
-        if pids:
-            claimed.update(pids)
-            storms.append((root, procs[root][1], pids, rule))
-
-    lowest = [p for p, n in sizes.items() if n > limit and not any(sizes.get(c, 0) > limit for c in kids.get(p, []))]
-    for root in sorted(lowest, key=lambda p: -sizes[p]):
-        if not protected(root):
-            add(root, "tree")
-            continue
-        for child in kids.get(root, []):  # the storm sits under an app or agent CLI: stop its children only
-            if child in procs and not protected(child):
-                add(child, "tree_children")
-
-    orphans = {}
-    for pid, (ppid, name) in procs.items():
-        if ppid == 1 and pid not in claimed:
-            orphans.setdefault(name, []).append(pid)
-    for name, pids in orphans.items():
-        if len(pids) > limit:
-            for pid in pids:
-                if not protected(pid):
-                    add(pid, "orphans")
-    return storms
+            ident = mg.identity(p)
+            if ident is not None:
+                targets[p] = ident
+    return targets
 
 
 # --- run ---
 
-def notify(msg):
+_children = []
+
+
+def _spawn(argv):
     try:
-        subprocess.Popen(["/usr/bin/osascript", "-e", 'display notification "%s" with title "zs-stormguard"'
-                          % re.sub(r'["\\]', "'", msg)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _children.append(subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
     except OSError:
         pass
+
+
+def _reap():
+    _children[:] = [c for c in _children if c.poll() is None]
+
+
+def notify(msg):
+    _spawn(["/usr/bin/osascript", "-e", 'display notification "%s" with title "zs-stormguard"'
+            % re.sub(r'["\\\r\n]', "'", msg)])
     slack = os.path.expanduser("~/bin/zs-slack")
     if os.access(slack, os.X_OK):
-        try:
-            subprocess.Popen([slack, "--key", "stormguard", "--every", "600", "alerts", "zs-stormguard: " + msg],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except OSError:
-            pass
+        _spawn([slack, "--key", "stormguard", "--every", "600", "alerts", "zs-stormguard: " + msg])
 
 
 def append_log(rec):
     LOG.parent.mkdir(parents=True, exist_ok=True)
+    if LOG.exists() and LOG.stat().st_size > LOG_CAP_BYTES:
+        os.replace(LOG, LOG.with_name(LOG.name + ".1"))
     with LOG.open("a") as fh:
         fh.write(json.dumps(rec) + "\n")
-    if LOG.stat().st_size > LOG_CAP_BYTES:
-        lines = LOG.read_text().splitlines(keepends=True)
-        tmp = LOG.with_name(LOG.name + ".tmp")
-        tmp.write_text("".join(lines[len(lines) // 2:]))
-        os.replace(tmp, LOG)
-
-
-def _emit(out, code=0):
-    out["summary"] = re.sub(r"[^\w .,:()=/+-]", "", out.get("summary", ""))[:200]
-    if out.get("status") != "ok" or out.get("errors") or sys.stdout.isatty():  # launchd runs it every 10 s
-        print(json.dumps(out))
-    return code
-
-
-def _refresh(me):
-    def refresh(targets):
-        """Workers forked below a target since the sample, with their identities."""
-        try:
-            procs, _ = list_procs()
-        except mg.SampleError:
-            return {}
-        flat = {p: (v[0], "") for p, v in procs.items()}
-        skip = set(mg.ancestors(flat, me)) | {me}
-        out = {}
-        for pid in procs:
-            if pid not in targets and pid not in skip and any(a in targets for a in mg.ancestors(flat, procs[pid][0])):
-                ident = mg.identity(pid)
-                if ident is not None:
-                    out[pid] = ident
-        return out
-    return refresh
-
-
-def main(me=None):
-    if os.environ.get("ZS_STORMGUARD") == "0":
-        return _emit({"status": "off", "summary": "ZS_STORMGUARD=0"})
-    me = os.getpid() if me is None else me
-    try:
-        LOCK.parent.mkdir(parents=True, exist_ok=True)
-        lock = LOCK.open("a")
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return _emit({"status": "busy", "summary": "another stormguard is running"})
-    except OSError:
-        lock = None  # a lock error never skips the guard
-    try:
-        return _guard(me)
-    finally:
-        if lock is not None:
-            lock.close()
-
-
-def _guard(me):
-    cfg = config()
-    errors = list(cfg["errors"])
-    try:
-        procs, source = list_procs()
-    except mg.SampleError as e:
-        return _emit({"status": "error", "summary": str(e), "errors": errors + [str(e)]}, 1)
-    storms = decide(procs, me, int(cfg["procs"]))
-    if not storms:
-        return _emit({"status": "ok", "summary": "%d processes, no storm (%s)" % (len(procs), source),
-                      "errors": errors})
-
-    targets = {}
-    for _, _, pids, _ in storms:
-        for p in pids:
-            ident = mg.identity(p)
-            if ident is not None:
-                targets[p] = ident
-    rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "dry_run": cfg["dry_run"], "user_procs": len(procs),
-           "source": source, "limit": int(cfg["procs"]), "errors": errors,
-           "storms": [{"root": r, "name": n, "path": path_of(r)[:300], "procs": len(p), "rule": rule,
-                       "top_names": _top_names(procs, p)} for r, n, p, rule in storms]}
-    names = ", ".join("%s pid %d (%d procs)" % (n, r, len(p)) for r, n, p, _ in storms[:4])
-    try:
-        append_log(dict(rec, phase="dry_run" if cfg["dry_run"] else "stopping"))
-    except OSError as e:
-        errors.append("log: %s" % e)
-    if cfg["dry_run"]:
-        notify("Would stop a process storm: %s" % names)
-        return _emit({"status": "dry_run", "summary": "would stop " + names, "errors": errors})
-
-    results = mg.stop_all(targets, cfg["grace_s"], refresh=_refresh(me))
-    counts = {}
-    for r in results.values():
-        counts[r] = counts.get(r, 0) + 1
-    rec["results"] = counts
-    try:
-        append_log(dict(rec, phase="done"))
-    except OSError as e:
-        errors.append("log: %s" % e)
-    notify("Stopped a process storm: %s" % names)
-    status = "partial" if counts.get("denied") else "stopped"
-    return _emit({"status": status, "summary": "stopped %s; %s" % (names, json.dumps(counts)), "errors": errors})
 
 
 def _top_names(procs, pids):
     counts = {}
     for p in pids:
-        n = procs[p][1] if p in procs else "?"
-        counts[n] = counts.get(n, 0) + 1
+        counts[procs[p][1]] = counts.get(procs[p][1], 0) + 1
     return sorted(counts.items(), key=lambda kv: -kv[1])[:3]
 
 
+def run_once(me):
+    """One pass. Returns the result dict (status ok, dry_run, stopped, partial or error)."""
+    cfg = config()
+    errors = list(cfg["errors"])
+    try:
+        procs = sample()
+    except SampleError as e:
+        return {"status": "error", "summary": str(e), "errors": errors + [str(e)]}
+    storms = decide(procs, me, cfg["procs"])
+    if not storms:
+        return {"status": "ok", "summary": "%d processes, no storm" % len(procs), "errors": errors}
+
+    names = ", ".join("%s pid %d (%d procs)" % (n, r, len(p)) for r, n, p in storms[:4])
+    rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "dry_run": cfg["dry_run"], "user_procs": len(procs),
+           "limit": cfg["procs"],
+           "storms": [{"root": r, "name": n, "path": path_of(r)[:300], "procs": len(p),
+                       "top_names": _top_names(procs, p)} for r, n, p in storms[:20]]}
+    if cfg["dry_run"]:
+        status, summary = "dry_run", "would stop " + names
+    else:
+        targets = confirmed_targets(storms, procs)
+        if not targets:
+            return {"status": "ok", "summary": "storm gone before it could be stopped", "errors": errors}
+        results = mg.stop_all(targets, cfg["grace_s"])  # no rescan: the next pass catches late workers
+        counts = {}
+        for r in results.values():
+            counts[r] = counts.get(r, 0) + 1
+        rec["results"] = counts
+        stopped = counts.get("terminated", 0) + counts.get("killed", 0)
+        status = "partial" if counts.get("denied") else "stopped"
+        summary = "stopped %d of %d: %s" % (stopped, len(targets), names)
+    try:
+        append_log(dict(rec, status=status, errors=errors))
+    except OSError as e:
+        errors.append("log: %s" % e)
+    notify(("Would stop" if cfg["dry_run"] else "Stopped") + " a process storm: " + names)
+    return {"status": status, "summary": summary, "errors": errors}
+
+
+def _lock():
+    LOCK.parent.mkdir(parents=True, exist_ok=True)
+    fh = LOCK.open("a")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        return None
+    return fh
+
+
+def _emit(out):
+    out["summary"] = re.sub(r"[^\w .,:()=/+-]", "", out.get("summary", ""))[:300]
+    print(json.dumps(out), flush=True)
+
+
+def main(argv):
+    if os.environ.get("ZS_STORMGUARD") == "0":
+        _emit({"status": "off", "summary": "ZS_STORMGUARD=0"})
+        return 0
+    try:
+        lock = _lock()
+    except OSError as e:
+        _emit({"status": "error", "summary": "lock: %s" % e})
+        return 1
+    if lock is None:
+        _emit({"status": "busy", "summary": "another stormguard is running"})
+        return 0
+    me = os.getpid()
+    if "--loop" not in argv:
+        out = run_once(me)
+        _emit(out)
+        return 1 if out["status"] == "error" else 0
+    last_error = None
+    while True:  # resident: no Python start-up needed when the machine is already drowning
+        out = run_once(me)
+        if out["status"] != "ok" or out["errors"]:
+            if out["status"] != "error" or out["summary"] != last_error:
+                _emit(out)  # each stop, and each new error once
+            last_error = out["summary"] if out["status"] == "error" else None
+        _reap()
+        time.sleep(INTERVAL_S)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
