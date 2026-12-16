@@ -24,7 +24,7 @@ A storm made of protected processes is therefore not caught; that is the price o
 an app or an agent session.
 
 Stopping reuses memguard.stop_all (SIGSTOP all, SIGTERM + SIGCONT, SIGKILL after GRACE_S) without
-its rescan. Each pid is checked against the sample (same parent, same start time) before its
+its rescan (a rescan widened the pid-reuse surface for little gain). Each pid is checked against the sample (same parent, same start time) before its
 identity is taken, and stop_all checks that identity before every signal. Workers forked after
 the sample are caught on the next pass.
 
@@ -173,7 +173,7 @@ def decide(procs, me, limit, path=path_of):
     mine = set(mg.ancestors({p: (v[0], "") for p, v in procs.items()}, me)) | {me}
     guarded = {p for p in procs if p in mine or is_protected(procs[p][1], path(p))}
 
-    sizes = {}  # unprotected processes below each unprotected pid, protected subtrees cut off
+    sizes, back = {}, set()  # back: (parent, child) edges that close a pid-reuse cycle; never counted
     for root in procs:
         if root in guarded or root in sizes:
             continue
@@ -183,15 +183,16 @@ def decide(procs, me, limit, path=path_of):
             live = [c for c in kids.get(p, []) if c in procs and c not in guarded]
             if done:
                 visiting.discard(p)
-                sizes[p] = sum(1 + sizes.get(c, 0) for c in live)
+                sizes[p] = sum(1 + sizes.get(c, 0) for c in live if (p, c) not in back)
             elif p not in sizes and p not in visiting:  # visiting: a pid-reuse cycle in the sample ends here
                 visiting.add(p)
+                back.update((p, c) for c in live if c in visiting)
                 stack.append((p, True))
                 stack.extend((c, False) for c in live if c not in sizes and c not in visiting)
 
     storms = []
     for p, n in sizes.items():
-        if n > limit and not any(sizes.get(c, 0) > limit for c in kids.get(p, [])):
+        if n > limit and not any(sizes.get(c, 0) > limit for c in kids.get(p, []) if (p, c) not in back):
             tree, todo, seen = [], [p], set()
             while todo:
                 q = todo.pop()
@@ -229,16 +230,23 @@ _children = []
 
 def _spawn(argv):
     try:
-        _children.append(subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        c = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        c.zs_started = time.monotonic()
+        _children.append(c)
     except OSError:
         pass
 
 
 def _reap():
+    """Drop finished alert helpers; kill (by the Popen handle, our own child) any stuck over 60 s."""
+    for c in _children:
+        if c.poll() is None and time.monotonic() - c.zs_started > 60:
+            c.kill()
+            c.poll()
     _children[:] = [c for c in _children if c.poll() is None]
 
 
-_last_notify = [0.0]
+_last_notify = [-1e9]  # monotonic starts near 0 at boot: the first alert must never be muted
 NOTIFY_EVERY_S = 60
 
 
@@ -268,25 +276,6 @@ def _top_names(procs, pids):
     return sorted(counts.items(), key=lambda kv: -kv[1])[:3]
 
 
-def _new_children(targets):
-    """{pid: identity} for unprotected children forked by a target since the sample (kernel read, ~1 ms)."""
-    found = {}
-    try:
-        pids = all_pids()
-    except SampleError:
-        return found
-    for p in pids:
-        if p in targets:
-            continue
-        b = bsdinfo(p)
-        if b is None or b[0] not in targets or b[1] != os.getuid() or is_protected(b[2], path_of(p)):
-            continue
-        ident = mg.identity(p)
-        if ident is not None and (bsdinfo(p) or (None,))[0] == b[0]:
-            found[p] = ident
-    return found
-
-
 def run_once(me):
     """One pass. Returns the result dict (status ok, dry_run, stopped, partial or error)."""
     cfg = config()
@@ -310,7 +299,7 @@ def run_once(me):
         targets = confirmed_targets(storms, procs)
         if not targets:
             return {"status": "ok", "summary": "storm gone before it could be stopped", "errors": errors}
-        results = mg.stop_all(targets, cfg["grace_s"], refresh=_new_children)
+        results = mg.stop_all(targets, cfg["grace_s"])  # no rescan: the next pass catches late workers
         counts = {}
         for r in results.values():
             counts[r] = counts.get(r, 0) + 1
@@ -338,7 +327,7 @@ def _lock():
 
 
 def _emit(out):
-    out["summary"] = re.sub(r"[^\w .,:()=/+-]", "", out.get("summary", ""))[:300]
+    out = dict(out, summary=re.sub(r"[^\w .,:()=/+-]", "", out.get("summary", ""))[:300])
     try:
         print(json.dumps(out), flush=True)
     except (OSError, ValueError):
@@ -354,7 +343,7 @@ def _on_term(signum, frame):
 
 def main(argv):
     loop = "--loop" in argv
-    if os.getuid() == 0:
+    if 0 in (os.getuid(), os.geteuid()):
         _emit({"status": "error", "summary": "refusing to run as root"})
         return 1
     while loop and os.environ.get("ZS_STORMGUARD") == "0":
@@ -376,23 +365,28 @@ def main(argv):
         _emit({"status": "busy", "summary": "another stormguard is running"})
         return 0
     me = os.getpid()
+    signal.signal(signal.SIGTERM, _on_term)  # a pass in progress always finishes: no tree is left frozen
     if not loop:
         out = run_once(me)
         out["errors"] = errors + out["errors"]
         _emit(out)
         return 1 if out["status"] == "error" else 0
-    signal.signal(signal.SIGTERM, _on_term)
     last_error = None
     while not _stop_requested[0]:  # resident: no Python start-up needed when the machine is already drowning
         try:
             out = run_once(me)
         except Exception as e:  # noqa: BLE001  one bad pass must not end the guard
             out = {"status": "error", "summary": "%s: %s" % (type(e).__name__, e), "errors": []}
-        if out["status"] != "ok" or out["errors"]:
-            if out["status"] != "error" or out["summary"] != last_error:
-                _emit(out)  # each stop, and each new error once
-            last_error = out["summary"] if out["status"] == "error" else None
-        _reap()
+        out["errors"] = errors + out["errors"]
+        errors = []  # startup lock errors are reported once, with the first pass
+        try:
+            if out["status"] != "ok" or out["errors"]:
+                if out["status"] != "error" or out["summary"] != last_error:
+                    _emit(out)  # each stop, and each new error once
+                last_error = out["summary"] if out["status"] == "error" else None
+            _reap()
+        except Exception:  # noqa: BLE001
+            pass
         if not _stop_requested[0]:
             time.sleep(INTERVAL_S)
     return 0

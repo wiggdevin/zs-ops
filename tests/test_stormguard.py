@@ -157,6 +157,15 @@ def test_pid_reuse_cycle_in_sample_terminates():
     assert root == 13 and len(pids) == 301
 
 
+def test_cycle_back_edge_is_not_counted_and_does_not_hide_a_storm():
+    # pid reuse during the sample: the root's parent slot is now one of its own workers
+    procs = merge(base(), {13: P(1005, "next-server")}, fan(13, 1000, 300))
+    (root, _, pids), = sg.decide(procs, 51, 250, NO_PATH)
+    assert root == 13 and len(pids) == 301
+    ring = {2000 + i: P(2000 + (i + 1) % 250) for i in range(250)}  # 250 distinct pids in a loop: not > 250
+    assert sg.decide(merge(base(), ring), 51, 250, NO_PATH) == []
+
+
 def test_unreadable_path_is_protected():
     assert sg.is_protected("node", "")
     procs = merge(base(), fan(13, 1000, 300))
