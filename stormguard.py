@@ -26,7 +26,9 @@ an app or an agent session.
 Stopping reuses memguard.stop_all (SIGSTOP all, SIGTERM + SIGCONT, SIGKILL after GRACE_S) without
 its rescan (a rescan widened the pid-reuse surface for little gain). Each pid is checked against the sample (same parent, same start time) before its
 identity is taken, and stop_all checks that identity before every signal. Workers forked after
-the sample are caught on the next pass.
+the sample are caught on the next pass while their parent lives. Known gap: workers whose parent
+died are reparented to launchd and no longer form one tree, so a dispersed orphan swarm is not
+caught (memwatch's memory pressure alerts still fire).
 
 Runs as a resident loop (`--loop`, one pass every INTERVAL_S) under launchd KeepAlive
 (com.zs.stormguard), on /usr/bin/python3 (3.9), no third-party modules. Without `--loop` it makes
@@ -165,12 +167,27 @@ def is_protected(name, path):
     return name in AGENT_CLIS or base in AGENT_CLIS or CLAUDE_VERSIONS in path
 
 
+def _kernel_ancestors(pid):
+    """The live parent chain from the kernel, through processes of any user."""
+    chain, seen = [], set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        chain.append(pid)
+        b = bsdinfo(pid)
+        if b is None:
+            break
+        pid = b[0]
+    return chain
+
+
 def decide(procs, me, limit, path=path_of):
     """procs {pid: (ppid, name, ...)}. Returns [(root, name, [pids])]: trees to stop, protected excluded."""
     kids = {}
     for pid, v in procs.items():
         kids.setdefault(v[0], []).append(pid)
-    mine = set(mg.ancestors({p: (v[0], "") for p, v in procs.items()}, me)) | {me}
+    # the sample walk plus the live kernel chain: a root-owned login in the chain is not in the per-user
+    # sample and must not cut the guard's own ancestry short
+    mine = set(mg.ancestors({p: (v[0], "") for p, v in procs.items()}, me)) | set(_kernel_ancestors(me)) | {me}
     guarded = {p for p in procs if p in mine or is_protected(procs[p][1], path(p))}
 
     sizes, back = {}, set()  # back: (parent, child) edges that close a pid-reuse cycle; never counted
