@@ -117,7 +117,7 @@ def bsdinfo(pid):
     """(ppid, uid, name, start) for a live, not exiting process; None otherwise."""
     info = _BsdInfo()
     size = ctypes.sizeof(info)
-    if _LIBPROC.proc_pidinfo(int(pid), PROC_PIDTBSDINFO, 0, ctypes.byref(info), size) != size:
+    if _LIBPROC is None or _LIBPROC.proc_pidinfo(int(pid), PROC_PIDTBSDINFO, 0, ctypes.byref(info), size) != size:
         return None
     if info.status == SZOMB or info.flags & PROC_FLAG_INEXIT:
         return None
