@@ -29,6 +29,10 @@
   <dict>
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <!-- A booted iOS Simulator runs 256-271 processes under launchd_sim; 250 killed it.
+         600 still stops a postcss-style storm (3,826 workers) within about 10 s. -->
+    <key>ZS_STORMGUARD_PROCS</key>
+    <string>600</string>
   </dict>
 </dict>
 </plist>
