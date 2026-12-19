@@ -15,7 +15,7 @@ Stdlib only (no deps). Talks to the mem0 REST API. DRY-RUN by default.
   python3 consolidate_memory.py --prune-code     # actually delete code-dumps
   MEM0_API=http://127.0.0.1:8765 USER_ID=zero-fleet python3 consolidate_memory.py
 """
-import os, re, sys, json, urllib.request, urllib.parse
+import os, re, sys, json, time, urllib.error, urllib.request, urllib.parse
 from difflib import SequenceMatcher
 
 
@@ -94,8 +94,20 @@ def _req(method, path, body=None):
     if TOKEN:
         headers["Authorization"] = f"Bearer {TOKEN}"
     r = urllib.request.Request(url, data=data, method=method, headers=headers)
-    with _OPENER.open(r, timeout=30) as resp:
-        return json.loads(resp.read() or "{}")
+    # Reads retry: the 09:00 run often lands while the MacBook is still waking and the
+    # Studio link is not up yet (2026-12-18 failed twice on TLS/connect timeouts).
+    waits = (20, 60) if method == "GET" else ()
+    for wait in (*waits, None):
+        try:
+            with _OPENER.open(r, timeout=30) as resp:
+                return json.loads(resp.read() or "{}")
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            if wait is None:
+                raise
+            print(f"… {method} {path.split('?')[0]} failed ({e}); retrying in {wait}s", file=sys.stderr)
+            time.sleep(wait)
 
 
 def list_memories():
