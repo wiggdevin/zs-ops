@@ -94,6 +94,35 @@ def test_failed_sensors_still_enforce_the_cap():
     assert roots(victims) == [(1, "proc_cap")] and not pressure
 
 
+VT = "node ./node_modules/.bin/../vitest/vitest.mjs run src/domains src/lib"
+
+
+def vt(root, n):
+    return tree(root, 0.5, VT, list(range(root, root + n)))
+
+
+def test_cpu_storm_stops_most_processes_first_and_keeps_one_run():
+    # 2026-12-19: four looped full suites, 16 workers each, load 204 on 16 cores, memory idle
+    trees = [vt(100, 17), vt(200, 16), vt(300, 15), vt(400, 17)]
+    victims, pressure = mg.decide(trees, 1 * GB, 1, CFG, load=204.0, ncpu=16)
+    assert not pressure
+    assert [r for r, rule in roots(victims)] == [100, 400, 200] and {v[4] for v in victims} == {"cpu"}
+
+
+def test_cpu_rule_needs_both_high_load_and_more_runner_procs_than_cores():
+    trees = [vt(100, 17), vt(200, 16), vt(300, 15), vt(400, 17)]
+    assert mg.decide(trees, 1 * GB, 1, CFG, load=40.0, ncpu=16) == ([], False)        # load below 4x cores
+    assert mg.decide([vt(1, 8), vt(20, 8)], 1 * GB, 1, CFG, load=200.0, ncpu=16) == ([], False)  # 16 procs fit
+    assert mg.decide([vt(1, 40)], 1 * GB, 1, CFG, load=200.0, ncpu=16) == ([], False)  # a lone run is kept
+    assert mg.decide(trees, 1 * GB, 1, CFG) == ([], False)                             # load unreadable
+
+
+def test_cpu_rule_does_not_stop_a_tree_twice():
+    trees = [tree(1, 40, VT, list(range(1, 30))), vt(100, 17), vt(200, 16)]
+    victims, _ = mg.decide(trees, 1 * GB, 1, CFG, load=204.0, ncpu=16)
+    assert roots(victims) == [(1, "proc_cap"), (100, "cpu")]
+
+
 def test_config_rejects_bad_numbers():
     env = {"ZS_MEMGUARD_KEEP_GB": "nan", "ZS_MEMGUARD_PROC_GB": "-1", "ZS_MEMGUARD_GRACE_S": "x",
            "ZS_MEMGUARD_COMPRESSED_GB": "inf"}

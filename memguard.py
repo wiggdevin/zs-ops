@@ -22,6 +22,13 @@ is never a separate target. Everything else is reported, never touched. Two rule
                    reports critical pressure, runner trees are stopped largest first
                    until their total is at or below KEEP_GB. The last tree is kept
                    unless the pressure is critical: one vision run (about 13 GB) fits.
+  cpu              (2026-12-19) when the 1-minute load is above LOAD_X times the core
+                   count and the runner trees hold more processes than there are cores,
+                   trees are stopped most processes first until their total is at or
+                   below the core count. The last tree is always kept. Added after an
+                   agent's load test looped four full vitest suites (one worker per core
+                   each, about 70 processes) and drove the load to 204 on 16 cores with
+                   memory idle, which no other rule or stormguard (250 per tree) caught.
 
 Memory is the physical footprint (resident plus compressed) from proc_pid_rusage,
 byte-accurate, not RSS: a process whose pages were compressed looks small in RSS
@@ -43,6 +50,7 @@ Tuning (env; an invalid number falls back to the default and is reported):
   ZS_MEMGUARD_COMPRESSED_GB  compressor trigger, GB             (default 16)
   ZS_MEMGUARD_KEEP_GB        runner total kept under pressure   (default 16)
   ZS_MEMGUARD_GRACE_S        SIGTERM to SIGKILL, seconds        (default 5, at most 30)
+  ZS_MEMGUARD_LOAD_X         cpu trigger, load per core         (default 4)
   ZS_MEMGUARD_DRY_RUN        1 = decide and log, stop nothing
   ZS_MEMGUARD=0              turn the guard off
 
@@ -73,7 +81,8 @@ RUNNERS = {"pytest", "py.test", "vitest", "jest"}
 JS_RUNNER_SCRIPTS = {"vitest", "vitest.mjs", "jest", "jest.js"}
 NUMBERS = (("proc_gb", "ZS_MEMGUARD_PROC_GB", 32.0, 1024), ("compressed_gb", "ZS_MEMGUARD_COMPRESSED_GB", 16.0, 1024),
            ("keep_gb", "ZS_MEMGUARD_KEEP_GB", 16.0, 1024),
-           ("grace_s", "ZS_MEMGUARD_GRACE_S", 5.0, 30))  # both callers stop the guard after 60 s
+           ("grace_s", "ZS_MEMGUARD_GRACE_S", 5.0, 30),  # both callers stop the guard after 60 s
+           ("load_x", "ZS_MEMGUARD_LOAD_X", 4.0, 64))
 
 
 def config():
@@ -202,11 +211,25 @@ def runner_trees(procs, me):
     return trees
 
 
-def decide(trees, compressed, level, cfg):
-    """trees: [(root, bytes, command, pids)]; compressed and level may be None (sensor failed).
+def decide(trees, compressed, level, cfg, load=None, ncpu=None):
+    """trees: [(root, bytes, command, pids)]; compressed, level, load and ncpu may be None (sensor failed).
 
     Returns (victims [(root, bytes, command, pids, rule)], pressure). Pure: no I/O.
     """
+    victims, pressure = _decide_memory(trees, compressed, level, cfg)
+    if load is not None and ncpu and load > cfg.get("load_x", 4.0) * ncpu:
+        chosen = {t[0] for t in victims}
+        rest = sorted((t for t in trees if t[0] not in chosen), key=lambda t: -len(t[3]))
+        total = sum(len(t[3]) for t in rest)
+        for i, t in enumerate(rest):  # most processes first; the last tree is always kept
+            if total <= ncpu or i == len(rest) - 1:
+                break
+            victims.append(t + ("cpu",))
+            total -= len(t[3])
+    return victims, pressure
+
+
+def _decide_memory(trees, compressed, level, cfg):
     trees = sorted(trees, key=lambda t: -t[1])
     capped = [t for t in trees if t[1] > cfg["proc_gb"] * GB]
     victims = [t + ("proc_cap",) for t in capped]
@@ -489,10 +512,12 @@ def _guard(me, errors):
             trees.append((root, sum(f[0] for f in seen.values() if f is not None), procs[root][1], idents))
     if unreadable:
         errors.append("%d runner footprint(s) unreadable" % unreadable)
-    victims, pressure = decide(trees, compressed, level, cfg)
+    load, ncpu = os.getloadavg()[0], os.cpu_count()
+    victims, pressure = decide(trees, compressed, level, cfg, load, ncpu)
 
     rec = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "load1": round(load, 1),
         "compressed_gb": None if compressed is None else round(compressed / GB, 1),
         "pressure_level": level,
         "pressure": pressure,
