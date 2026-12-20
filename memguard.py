@@ -28,7 +28,11 @@ is never a separate target. Everything else is reported, never touched. Two rule
                    below the core count. The last tree is always kept. Added after an
                    agent's load test looped four full vitest suites (one worker per core
                    each, about 70 processes) and drove the load to 204 on 16 cores with
-                   memory idle, which no other rule or stormguard (250 per tree) caught.
+                   memory idle, which no other rule or stormguard (per-tree limit) caught.
+                   Log-only by default: it logs phase cpu_storm and notifies. Set
+                   ZS_MEMGUARD_CPU=stop to enforce. A looped runner is relaunched by its
+                   parent, and at load 200 ps itself can time out, so the real fix is a
+                   worker cap in the project's test config.
 
 Memory is the physical footprint (resident plus compressed) from proc_pid_rusage,
 byte-accurate, not RSS: a process whose pages were compressed looks small in RSS
@@ -51,6 +55,7 @@ Tuning (env; an invalid number falls back to the default and is reported):
   ZS_MEMGUARD_KEEP_GB        runner total kept under pressure   (default 16)
   ZS_MEMGUARD_GRACE_S        SIGTERM to SIGKILL, seconds        (default 5, at most 30)
   ZS_MEMGUARD_LOAD_X         cpu trigger, load per core         (default 4)
+  ZS_MEMGUARD_CPU=stop       enforce the cpu rule (default: log and notify only)
   ZS_MEMGUARD_DRY_RUN        1 = decide and log, stop nothing
   ZS_MEMGUARD=0              turn the guard off
 
@@ -98,6 +103,7 @@ def config():
             v = default
         cfg[key] = v
     cfg["dry_run"] = os.environ.get("ZS_MEMGUARD_DRY_RUN") == "1"
+    cfg["cpu_stop"] = os.environ.get("ZS_MEMGUARD_CPU") == "stop"
     cfg["errors"] = errors
     return cfg
 
@@ -341,6 +347,14 @@ def list_procs():
     return procs
 
 
+def loadavg():
+    """(1-minute load, core count); either may be None."""
+    try:
+        return os.getloadavg()[0], os.cpu_count()
+    except OSError:
+        return None, os.cpu_count()
+
+
 def sample():
     """(procs {pid: (ppid, command)}, compressed bytes or None, pressure level or None)."""
     return list_procs(), compressor_bytes(), sysctl_int("kern.memorystatus_vm_pressure_level")
@@ -512,12 +526,23 @@ def _guard(me, errors):
             trees.append((root, sum(f[0] for f in seen.values() if f is not None), procs[root][1], idents))
     if unreadable:
         errors.append("%d runner footprint(s) unreadable" % unreadable)
-    load, ncpu = os.getloadavg()[0], os.cpu_count()
+    load, ncpu = loadavg()
     victims, pressure = decide(trees, compressed, level, cfg, load, ncpu)
+    cpu_seen = [v for v in victims if v[4] == "cpu"]
+    if cpu_seen and not cfg.get("cpu_stop"):  # log-only until ZS_MEMGUARD_CPU=stop
+        victims = [v for v in victims if v[4] != "cpu"]
+        storm = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "phase": "cpu_storm", "load1": round(load, 1),
+                 "ncpu": ncpu, "would_stop": [{"pid": r, "procs": len(p), "command": c[:300]}
+                                              for r, _, c, p, _ in cpu_seen]}
+        try:
+            append_log(storm)
+        except OSError as e:
+            errors.append("log: %s" % e)
+        notify("CPU storm, load %.0f: %d test run(s) hold too many workers (log-only)" % (load, len(cpu_seen)))
 
     rec = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "load1": round(load, 1),
+        "load1": None if load is None else round(load, 1),
         "compressed_gb": None if compressed is None else round(compressed / GB, 1),
         "pressure_level": level,
         "pressure": pressure,

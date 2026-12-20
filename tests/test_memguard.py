@@ -123,6 +123,21 @@ def test_cpu_rule_does_not_stop_a_tree_twice():
     assert roots(victims) == [(1, "proc_cap"), (100, "cpu")]
 
 
+STORM = {11: (1, PY), 12: (11, "python worker"), 13: (11, "python worker"),
+         20: (1, "node /x/node_modules/.bin/vitest run"), 21: (20, "node worker")}
+
+
+def test_main_cpu_rule_is_log_only_unless_enforced():
+    sizes = {11: 1, 12: 1, 13: 1, 20: 1, 21: 1}
+    code, out, calls, log = _run_main(STORM, 1 * GB, 1, sizes=sizes, load=(204.0, 2))
+    assert out["status"] == "ok" and calls == [], out
+    assert [r["phase"] for r in log] == ["cpu_storm"] and log[0]["would_stop"][0]["pid"] == 11
+    code, out, calls, log = _run_main(STORM, 1 * GB, 1, {"ZS_MEMGUARD_CPU": "stop"}, sizes=sizes, load=(204.0, 2))
+    assert out["status"] == "stopped" and calls == [{11: "id11", 12: "id12", 13: "id13"}], (out, calls)
+    code, out, calls, log = _run_main(STORM, 1 * GB, 1, {"ZS_MEMGUARD_CPU": "stop"}, sizes=sizes, load=(None, 2))
+    assert out["status"] == "ok" and calls == [] and log == []
+
+
 def test_config_rejects_bad_numbers():
     env = {"ZS_MEMGUARD_KEEP_GB": "nan", "ZS_MEMGUARD_PROC_GB": "-1", "ZS_MEMGUARD_GRACE_S": "x",
            "ZS_MEMGUARD_COMPRESSED_GB": "inf"}
@@ -196,12 +211,13 @@ def _isolated(fn):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _run_main(fake_procs, compressed, level, env=None, sizes=None, outcome="terminated"):
+def _run_main(fake_procs, compressed, level, env=None, sizes=None, outcome="terminated", load=(2.0, 16)):
     """main() with a stubbed sampler and facts; stop_all records instead of signalling."""
     calls = []
     sizes = sizes or {11: 20, 12: 5, 20: 18, 30: 40}
-    saved = (mg.sample, mg.facts, mg.stop_all, mg.notify)
+    saved = (mg.sample, mg.facts, mg.stop_all, mg.notify, mg.loadavg)
     mg.sample = lambda: (fake_procs, compressed, level)
+    mg.loadavg = lambda: load
     mg.facts = lambda pid: (int(sizes[pid] * GB), "id%d" % pid) if pid in sizes else None
     mg.stop_all = lambda targets, grace, refresh=None: calls.append(dict(targets)) or {p: outcome for p in targets}
     mg.notify = lambda msg: None
@@ -214,7 +230,7 @@ def _run_main(fake_procs, compressed, level, env=None, sizes=None, outcome="term
         (code, log), out = _isolated(go)
         return code, out, calls, log
     finally:
-        mg.sample, mg.facts, mg.stop_all, mg.notify = saved
+        mg.sample, mg.facts, mg.stop_all, mg.notify, mg.loadavg = saved
         for k in env or {}:
             del os.environ[k]
 
