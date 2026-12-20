@@ -94,6 +94,50 @@ def test_failed_sensors_still_enforce_the_cap():
     assert roots(victims) == [(1, "proc_cap")] and not pressure
 
 
+VT = "node ./node_modules/.bin/../vitest/vitest.mjs run src/domains src/lib"
+
+
+def vt(root, n):
+    return tree(root, 0.5, VT, list(range(root, root + n)))
+
+
+def test_cpu_storm_stops_most_processes_first_and_keeps_one_run():
+    # 2026-12-19: four looped full suites, 16 workers each, load 204 on 16 cores, memory idle
+    trees = [vt(100, 17), vt(200, 16), vt(300, 15), vt(400, 17)]
+    victims, pressure = mg.decide(trees, 1 * GB, 1, CFG, load=204.0, ncpu=16)
+    assert not pressure
+    assert [r for r, rule in roots(victims)] == [100, 400, 200] and {v[4] for v in victims} == {"cpu"}
+
+
+def test_cpu_rule_needs_both_high_load_and_more_runner_procs_than_cores():
+    trees = [vt(100, 17), vt(200, 16), vt(300, 15), vt(400, 17)]
+    assert mg.decide(trees, 1 * GB, 1, CFG, load=40.0, ncpu=16) == ([], False)        # load below 4x cores
+    assert mg.decide([vt(1, 8), vt(20, 8)], 1 * GB, 1, CFG, load=200.0, ncpu=16) == ([], False)  # 16 procs fit
+    assert mg.decide([vt(1, 40)], 1 * GB, 1, CFG, load=200.0, ncpu=16) == ([], False)  # a lone run is kept
+    assert mg.decide(trees, 1 * GB, 1, CFG) == ([], False)                             # load unreadable
+
+
+def test_cpu_rule_does_not_stop_a_tree_twice():
+    trees = [tree(1, 40, VT, list(range(1, 30))), vt(100, 17), vt(200, 16)]
+    victims, _ = mg.decide(trees, 1 * GB, 1, CFG, load=204.0, ncpu=16)
+    assert roots(victims) == [(1, "proc_cap"), (100, "cpu")]
+
+
+STORM = {11: (1, PY), 12: (11, "python worker"), 13: (11, "python worker"),
+         20: (1, "node /x/node_modules/.bin/vitest run"), 21: (20, "node worker")}
+
+
+def test_main_cpu_rule_is_log_only_unless_enforced():
+    sizes = {11: 1, 12: 1, 13: 1, 20: 1, 21: 1}
+    code, out, calls, log = _run_main(STORM, 1 * GB, 1, sizes=sizes, load=(204.0, 2))
+    assert out["status"] == "ok" and calls == [], out
+    assert [r["phase"] for r in log] == ["cpu_storm"] and log[0]["would_stop"][0]["pid"] == 11
+    code, out, calls, log = _run_main(STORM, 1 * GB, 1, {"ZS_MEMGUARD_CPU": "stop"}, sizes=sizes, load=(204.0, 2))
+    assert out["status"] == "stopped" and calls == [{11: "id11", 12: "id12", 13: "id13"}], (out, calls)
+    code, out, calls, log = _run_main(STORM, 1 * GB, 1, {"ZS_MEMGUARD_CPU": "stop"}, sizes=sizes, load=(None, 2))
+    assert out["status"] == "ok" and calls == [] and log == []
+
+
 def test_config_rejects_bad_numbers():
     env = {"ZS_MEMGUARD_KEEP_GB": "nan", "ZS_MEMGUARD_PROC_GB": "-1", "ZS_MEMGUARD_GRACE_S": "x",
            "ZS_MEMGUARD_COMPRESSED_GB": "inf"}
@@ -167,12 +211,13 @@ def _isolated(fn):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _run_main(fake_procs, compressed, level, env=None, sizes=None, outcome="terminated"):
+def _run_main(fake_procs, compressed, level, env=None, sizes=None, outcome="terminated", load=(2.0, 16)):
     """main() with a stubbed sampler and facts; stop_all records instead of signalling."""
     calls = []
     sizes = sizes or {11: 20, 12: 5, 20: 18, 30: 40}
-    saved = (mg.sample, mg.facts, mg.stop_all, mg.notify)
+    saved = (mg.sample, mg.facts, mg.stop_all, mg.notify, mg.loadavg)
     mg.sample = lambda: (fake_procs, compressed, level)
+    mg.loadavg = lambda: load
     mg.facts = lambda pid: (int(sizes[pid] * GB), "id%d" % pid) if pid in sizes else None
     mg.stop_all = lambda targets, grace, refresh=None: calls.append(dict(targets)) or {p: outcome for p in targets}
     mg.notify = lambda msg: None
@@ -185,7 +230,7 @@ def _run_main(fake_procs, compressed, level, env=None, sizes=None, outcome="term
         (code, log), out = _isolated(go)
         return code, out, calls, log
     finally:
-        mg.sample, mg.facts, mg.stop_all, mg.notify = saved
+        mg.sample, mg.facts, mg.stop_all, mg.notify, mg.loadavg = saved
         for k in env or {}:
             del os.environ[k]
 
