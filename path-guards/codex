@@ -21,7 +21,7 @@
 #
 # Deliberate use, for a worker that never opens a browser: `ZS_CODEX_SANDBOX_OK=1 codex exec ...`.
 # Residuals: the real binary by absolute path, a PATH without this directory, sandbox settings from a
-# config profile or default_permissions, TOML escapes in a -c value, and `codex exec resume` of a
+# config profile, a repo's .codex/config.toml or default_permissions, TOML escapes in a -c value, and `codex exec resume` of a
 # session saved in workspace-write. Log: ~/.config/zs-ops/codex-guard.log (time, decision, mode,
 # cwd; never the arguments, which can hold prompts or tokens). Reversible: delete this file.
 REAL="${ZS_CODEX_REAL:-/opt/homebrew/bin/codex}"
@@ -40,24 +40,23 @@ _cfg() {
   v=${1#*=}
   v=$(printf '%s' "${v%%#*}" | LC_ALL=C /usr/bin/tr -d " \t\r\n\"'" 2>/dev/null)
   cfg="$v"
-  [ "$lvl" = exec ] && ecfg=1
 }
 
 # Record a sandbox selector at the current level. A bypass (--yolo) at a level wins over -s there.
 _sel() {
   if [ "$lvl" = exec ]; then [ "$esel" = danger-full-access ] || esel="$1"
-  else [ "$rsel" = danger-full-access ] || { rsel="$1"; rsrc="$2"; }; fi
+  else [ "$rsel" = danger-full-access ] || rsel="$1"; fi
 }
 
 # Root subcommands of codex 0.179 other than exec: once one is chosen, nothing here concerns us.
 OTHER=" agents review login logout mcp plugin app-server remote-control app completion update doctor sandbox debug resume queue archive delete migrate-rollouts migrate-nfs-db unarchive fork exec-server features help "
 
-lvl=root; epos=0; help=0; want=""; images=0; cfg=""; ecfg=0
-rsel=""; rsrc=""; esel=""  # selector modes at root and on exec; rsrc=preset when from --approve-for-me
+lvl=root; epos=0; help=0; want=""; images=0; cfg=""
+rsel=""; esel=""  # selector modes at root and on exec
 for a in "$@"; do
   if [ -n "$want" ]; then  # the value of the option before it
     case "$want" in
-      s) _sel "$a" flag ;;
+      s) _sel "$a" ;;
       c) _cfg "$a" ;;
     esac
     want=""; continue
@@ -71,15 +70,15 @@ for a in "$@"; do
     -s|--sandbox) want=s ;;
     -c|--config) want=c ;;
     -i|--image) want=v; images=1 ;;
-    --sandbox=*) _sel "${a#*=}" flag ;;
+    --sandbox=*) _sel "${a#*=}" ;;
     --config=*) _cfg "${a#*=}" ;;
-    --approve-for-me|--not-so-yolo) _sel workspace-write preset ;;
-    --dangerously-bypass-approvals-and-sandbox|--yolo) _sel danger-full-access flag ;;
+    --approve-for-me|--not-so-yolo) _sel workspace-write ;;
+    --dangerously-bypass-approvals-and-sandbox|--yolo) _sel danger-full-access ;;
     --enable|--disable|--remote|--remote-auth-token-env|--env|--model|--local-provider|--profile|\
     --cd|--add-dir|--ask-for-approval|--thread-source|--cyber-access-program|--output-schema|\
     --color|--output-last-message|--base|--commit|--title|-m|-p|-C|-a|-o) want=v ;;
     --*) ;;
-    -s?*) v=${a#-s}; _sel "${v#=}" flag ;;
+    -s?*) v=${a#-s}; _sel "${v#=}" ;;
     -c?*) v=${a#-c}; _cfg "${v#=}" ;;
     -*) ;;
     *)
@@ -98,7 +97,7 @@ done
 mode=""
 if [ "$lvl" = exec ]; then
   if [ -n "$esel" ]; then mode="$esel"
-  elif [ -n "$rsel" ] && ! { [ "$rsrc" = preset ] && [ "$ecfg" = 1 ]; }; then mode="$rsel"
+  elif [ -n "$rsel" ]; then mode="$rsel"
   else mode="$cfg"; fi
 fi
 if [ "$help" = 1 ] || [ "$mode" != workspace-write ]; then

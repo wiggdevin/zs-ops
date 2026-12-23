@@ -30,6 +30,7 @@ BLOCKED = [
     "codex -s read-only exec -s workspace-write x",  # exec's own selector wins over the root one
     "codex --yolo exec -s workspace-write x",
     "codex --yolo exec --approve-for-me x",
+    "codex --approve-for-me exec -c sandbox_mode=read-only x",  # the preset is appended last
     "codex --image=a.png exec -s workspace-write x",  # an attached image takes one value
     "codex -ia.png exec -s workspace-write x",
     "codex -s workspace-write --image=a.png exec x",
@@ -90,7 +91,6 @@ RAN = [
     "codex exec -s workspace-write --dangerously-bypass-approvals-and-sandbox x",
     "codex -s workspace-write exec -s danger-full-access x",
     "codex --yolo exec x",  # exec inherits the root bypass
-    "codex --approve-for-me exec -c sandbox_mode=read-only x",  # root preset, exec override
     "codex -s workspace-write help exec",
     "codex -s workspace-write review --base exec",
     "codex sandbox -c sandbox_mode=workspace-write echo exec",
