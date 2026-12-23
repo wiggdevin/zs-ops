@@ -27,7 +27,15 @@ BLOCKED = [
     "codex exec -csandbox_mode=workspace-write x",
     "codex exec -c 'sandbox_mode = \"workspace-write\" # worker profile' x",
     "codex exec -c sandbox_mode=read-only -s workspace-write x",  # -s wins over -c in codex
-    "codex exec -s read-only -s workspace-write x",  # the last -s wins
+    "codex -s read-only exec -s workspace-write x",  # exec's own selector wins over the root one
+    "codex --yolo exec -s workspace-write x",
+    "codex --yolo exec --approve-for-me x",
+    "codex --image=a.png exec -s workspace-write x",  # an attached image takes one value
+    "codex -ia.png exec -s workspace-write x",
+    "codex -s workspace-write --image=a.png exec x",
+    "codex exec -s workspace-write review help",  # help is review's prompt here
+    "codex exec -s workspace-write resume abc help",
+    "codex exec -s workspace-write review --base help",
     "codex -s read-only exec --approve-for-me x",
     "codex exec --not-so-yolo x",
     "codex -s workspace-write foo exec x",  # clap binds foo to the root prompt and still runs exec
@@ -80,7 +88,16 @@ RAN = [
     "codex --approve-for-me exec -s read-only x",
     "codex exec -s workspace-write --yolo x",
     "codex exec -s workspace-write --dangerously-bypass-approvals-and-sandbox x",
-    "codex exec -s workspace-write -c sandbox_mode=danger-full-access -s danger-full-access x",
+    "codex -s workspace-write exec -s danger-full-access x",
+    "codex --yolo exec x",  # exec inherits the root bypass
+    "codex --approve-for-me exec -c sandbox_mode=read-only x",  # root preset, exec override
+    "codex -s workspace-write help exec",
+    "codex -s workspace-write review --base exec",
+    "codex sandbox -c sandbox_mode=workspace-write echo exec",
+    "codex -s workspace-write resume exec",
+    "codex -s workspace-write -i a.png - exec",  # - is an image file; exec is too
+    "codex exec -s workspace-write --image=a.png help",
+    "codex exec --ignore-user-config x",  # built-in default is read-only
     "codex exec -s workspace-write help",
     "codex exec -s workspace-write -hV",
     "codex exec -s read-only -c mcp_servers.b.env.sandbox_mode=workspace-write x",
@@ -105,8 +122,15 @@ TEXT = [  # mention the flag but never call codex
 ]
 
 
-def setup():
+def setup(guard_shell=None):
     root = Path(tempfile.mkdtemp(prefix="codex-guard-"))
+    guards = GUARDS
+    if guard_shell:  # the same guard, run by another /bin/sh-like shell
+        guards = root / "guards"
+        guards.mkdir()
+        body = (GUARDS / "codex").read_text().split("\n", 1)[1]
+        (guards / "codex").write_text("#!%s\n%s" % (shutil.which(guard_shell), body))
+        (guards / "codex").chmod(0o755)
     stub_bin = root / "bin"
     stub_bin.mkdir()
     real = root / "real-codex"
@@ -119,15 +143,15 @@ def setup():
     home = root / "home"
     (home / ".config/zs-ops").mkdir(parents=True)
     env = {
-        "PATH": "%s:%s:/usr/bin:/bin" % (GUARDS, stub_bin),
+        "PATH": "%s:%s:/usr/bin:/bin" % (guards, stub_bin),
         "HOME": str(home),
         "ZS_CODEX_REAL": str(real),
     }
     return root, home, env
 
 
-def outcome(shell, command):
-    root, home, env = setup()
+def outcome(shell, command, guard_shell=None):
+    root, home, env = setup(guard_shell)
     try:
         if shell != "bash" and "$'" in command:
             return None
@@ -146,11 +170,12 @@ def outcome(shell, command):
 
 def check(cases, want):
     bad = []
-    for shell in SHELLS:
+    runs = [(s, None) for s in SHELLS] + ([("sh", "dash")] if shutil.which("dash") else [])
+    for shell, guard_shell in runs:
         for c in cases:
-            got = outcome(shell, c)
+            got = outcome(shell, c, guard_shell)
             if got is not None and got != want:
-                bad.append("%s: %r -> %s (want %s)" % (shell, c, got, want))
+                bad.append("%s/%s: %r -> %s (want %s)" % (shell, guard_shell or "sh", c, got, want))
     assert not bad, "\n".join(bad)
 
 
@@ -172,6 +197,7 @@ def test_bash_ansi_c_quoting():
     assert outcome("bash", "codex exec -c $'sandbox_mode\\t=\\tworkspace-write' x") == "blocked"
     assert outcome("bash", "printf '%s\\n' $'don\\'t; codex exec -s workspace-write x'") == "none"
     assert outcome("bash", "codex exec -c $'sandbox_mode=\"workspace-write\"\\r' x") == "blocked"
+    assert outcome("bash", "codex exec -c $'\\nsandbox_mode=workspace-write' x") == "blocked"
 
 
 def test_exit_code_and_log_hold_no_arguments():
@@ -215,8 +241,9 @@ def test_override_is_one_shot():
     root, home, env = setup()
     try:
         env["ZS_CODEX_SANDBOX_OK"] = "1"
-        r = subprocess.run(["sh", "-c", "codex exec -s workspace-write x"], cwd=str(root), env=env, stdin=subprocess.DEVNULL)
-        assert r.returncode == 7 and (home / "okvar").read_text() == "unset"
+        for c in ("codex exec -s workspace-write x", "codex exec -s read-only x", "codex --version"):
+            r = subprocess.run(["sh", "-c", c], cwd=str(root), env=env, stdin=subprocess.DEVNULL)
+            assert r.returncode == 7 and (home / "okvar").read_text() == "unset", c
     finally:
         shutil.rmtree(str(root), ignore_errors=True)
 
@@ -230,6 +257,11 @@ def test_no_log_dir_and_no_tr_on_path():
                            cwd=str(root), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
         assert r.returncode == 3 and "BLOCKED by the codex guard" in r.stderr, r
         assert "not found" not in r.stderr, r.stderr
+        (home / ".config/zs-ops").mkdir(parents=True)
+        subprocess.run(["/bin/sh", "-c", "codex exec -s workspace-write x"], cwd=str(root), env=env,
+                       stdin=subprocess.DEVNULL, capture_output=True)
+        line = (home / ".config/zs-ops/codex-guard.log").read_text()
+        assert line.startswith("20") and " DENY workspace-write " in line, line
     finally:
         shutil.rmtree(str(root), ignore_errors=True)
 

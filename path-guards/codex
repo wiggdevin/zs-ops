@@ -11,9 +11,10 @@
 # check. ~/.codex/config.toml already defaults to danger-full-access.
 #
 # What it refuses: `codex exec` / `codex e` (also through codex-deepseek, which calls `codex`) whose
-# effective sandbox is workspace-write, worked out as Codex 0.179 does: the last `-s/--sandbox` or
-# `--approve-for-me`/`--not-so-yolo` wins over `-c sandbox_mode=...`, and
-# `--dangerously-bypass-approvals-and-sandbox`/`--yolo` wins over both. Everything else passes
+# effective sandbox is workspace-write, worked out as Codex 0.179 does: a selector (`-s/--sandbox`,
+# `--approve-for-me`/`--not-so-yolo`, `--yolo`/`--dangerously-bypass-approvals-and-sandbox`, the last
+# winning over -s) beats `-c sandbox_mode=...`, and exec inherits the root selector only when it
+# names none of its own. Everything else passes
 # straight through: the TUI, `codex sandbox`, `codex review`, app-server, read-only runs, help. It
 # reads argv after the shell has parsed it, so quoting, heredocs, `bash -c`, eval and wrappers make
 # no difference.
@@ -21,35 +22,48 @@
 # Deliberate use, for a worker that never opens a browser: `ZS_CODEX_SANDBOX_OK=1 codex exec ...`.
 # Residuals: the real binary by absolute path, a PATH without this directory, sandbox settings from a
 # config profile or default_permissions, TOML escapes in a -c value, and `codex exec resume` of a
-# session saved in workspace-write. Log: ~/.config/zs-ops/codex-guard.log (time, decision, the flag,
+# session saved in workspace-write. Log: ~/.config/zs-ops/codex-guard.log (time, decision, mode,
 # cwd; never the arguments, which can hold prompts or tokens). Reversible: delete this file.
 REAL="${ZS_CODEX_REAL:-/opt/homebrew/bin/codex}"
 LOG="$HOME/.config/zs-ops/codex-guard.log"
 [ -f "$REAL" ] && [ -x "$REAL" ] || { echo "codex guard: real codex not found at $REAL" >&2; exit 127; }
+ok="${ZS_CODEX_SANDBOX_OK:-}"
+unset ZS_CODEX_SANDBOX_OK  # one launch only: the worker and its children never inherit it
 
-_log() { { printf '%s %s %s cwd=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" "$PWD" >> "$LOG"; } 2>/dev/null; }
+_log() { { printf '%s %s %s cwd=%s\n' "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" "$PWD" >> "$LOG"; } 2>/dev/null; }
 
-# The sandbox_mode a -c/--config value sets, or nothing. Only the top-level key counts.
+# The sandbox_mode a -c/--config value sets, into $cfg. Only the top-level key counts.
 _cfg() {
   case "$1" in *sandbox_mode*=*) ;; *) return 0 ;; esac
-  k=$(printf '%s' "${1%%=*}" | LC_ALL=C /usr/bin/tr -d " \t\r\"'" 2>/dev/null)
+  k=$(printf '%s' "${1%%=*}" | LC_ALL=C /usr/bin/tr -d " \t\r\n\"'" 2>/dev/null)
   [ "$k" = sandbox_mode ] || return 0
   v=${1#*=}
   v=$(printf '%s' "${v%%#*}" | LC_ALL=C /usr/bin/tr -d " \t\r\n\"'" 2>/dev/null)
   cfg="$v"
+  [ "$lvl" = exec ] && ecfg=1
 }
 
-exe=0; help=0; want=""; images=0; flag=""; cfg=""; bypass=0
+# Record a sandbox selector at the current level. A bypass (--yolo) at a level wins over -s there.
+_sel() {
+  if [ "$lvl" = exec ]; then [ "$esel" = danger-full-access ] || esel="$1"
+  else [ "$rsel" = danger-full-access ] || { rsel="$1"; rsrc="$2"; }; fi
+}
+
+# Root subcommands of codex 0.179 other than exec: once one is chosen, nothing here concerns us.
+OTHER=" agents review login logout mcp plugin app-server remote-control app completion update doctor sandbox debug resume queue archive delete migrate-rollouts migrate-nfs-db unarchive fork exec-server features help "
+
+lvl=root; epos=0; help=0; want=""; images=0; cfg=""; ecfg=0
+rsel=""; rsrc=""; esel=""  # selector modes at root and on exec; rsrc=preset when from --approve-for-me
 for a in "$@"; do
   if [ -n "$want" ]; then  # the value of the option before it
     case "$want" in
-      s) flag="$a" ;;
+      s) _sel "$a" flag ;;
       c) _cfg "$a" ;;
     esac
     want=""; continue
   fi
-  if [ "$images" = 1 ]; then  # -i/--image takes files until the next option, as clap does
-    case "$a" in -*) images=0 ;; *) continue ;; esac
+  if [ "$images" = 1 ]; then  # a separated -i/--image takes files until the next option, as clap does
+    case "$a" in -?*) images=0 ;; *) continue ;; esac
   fi
   case "$a" in
     --) break ;;
@@ -57,31 +71,41 @@ for a in "$@"; do
     -s|--sandbox) want=s ;;
     -c|--config) want=c ;;
     -i|--image) want=v; images=1 ;;
-    --image=*|-i?*) images=1 ;;
-    --sandbox=*) flag="${a#*=}" ;;
+    --sandbox=*) _sel "${a#*=}" flag ;;
     --config=*) _cfg "${a#*=}" ;;
-    --approve-for-me|--not-so-yolo) flag=workspace-write ;;
-    --dangerously-bypass-approvals-and-sandbox|--yolo) bypass=1 ;;
+    --approve-for-me|--not-so-yolo) _sel workspace-write preset ;;
+    --dangerously-bypass-approvals-and-sandbox|--yolo) _sel danger-full-access flag ;;
     --enable|--disable|--remote|--remote-auth-token-env|--env|--model|--local-provider|--profile|\
     --cd|--add-dir|--ask-for-approval|--thread-source|--cyber-access-program|--output-schema|\
-    --color|--output-last-message|-m|-p|-C|-a|-o) want=v ;;
+    --color|--output-last-message|--base|--commit|--title|-m|-p|-C|-a|-o) want=v ;;
     --*) ;;
-    -s?*) v=${a#-s}; flag="${v#=}" ;;
+    -s?*) v=${a#-s}; _sel "${v#=}" flag ;;
     -c?*) v=${a#-c}; _cfg "${v#=}" ;;
     -*) ;;
-    exec|e) exe=1 ;;
-    help) [ "$exe" = 1 ] && help=1 ;;
+    *)
+      if [ "$lvl" = root ]; then
+        case "$a" in
+          exec|e) lvl="exec" ;;
+          *) case "$OTHER" in *" $a "*) exec "$REAL" "$@" ;; esac ;;  # another subcommand
+        esac
+      else
+        epos=$((epos + 1))  # exec's first word may be its own subcommand; later words are prompt
+        [ "$epos" = 1 ] && [ "$a" = help ] && help=1
+      fi ;;
   esac
 done
 
-mode="${flag:-$cfg}"
-[ "$bypass" = 1 ] && mode=danger-full-access
-if [ "$exe" = 0 ] || [ "$help" = 1 ] || [ "$mode" != workspace-write ]; then
+mode=""
+if [ "$lvl" = exec ]; then
+  if [ -n "$esel" ]; then mode="$esel"
+  elif [ -n "$rsel" ] && ! { [ "$rsrc" = preset ] && [ "$ecfg" = 1 ]; }; then mode="$rsel"
+  else mode="$cfg"; fi
+fi
+if [ "$help" = 1 ] || [ "$mode" != workspace-write ]; then
   exec "$REAL" "$@"
 fi
-if [ "${ZS_CODEX_SANDBOX_OK:-}" = 1 ]; then
+if [ "$ok" = 1 ]; then
   _log ALLOW-OVERRIDE workspace-write
-  unset ZS_CODEX_SANDBOX_OK  # one launch only: the worker's own children don't inherit it
   exec "$REAL" "$@"
 fi
 _log DENY workspace-write
