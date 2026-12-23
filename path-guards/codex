@@ -1,0 +1,87 @@
+#!/bin/sh
+# ZS codex-guard: PATH shadow for the Codex CLI that refuses `codex exec` in the workspace-write sandbox.
+#
+# Why. On macOS, Codex's workspace-write sandbox is Seatbelt, and every child process inherits it.
+# Seatbelt denies the Mach lookups a browser needs at startup, so every Playwright, agent-browser,
+# HyperFrames or Chrome launch inside such a worker dies at once: Chromium with FATAL
+# `bootstrap_check_in org.chromium.Chromium.MachPortRendezvousServer.<pid>: Permission denied (1100)`
+# (SIGTRAP, openai/codex#21292), headed browsers and WebKit with SIGABRT in RegisterApplication.
+# Each leaves a "quit unexpectedly" report. On 2026-12-22/23, orchestrators that dispatched UI
+# workers with `-s workspace-write` produced 14 such sessions, about 40 crash reports and no browser
+# check. ~/.codex/config.toml already defaults to danger-full-access.
+#
+# What it refuses: `codex exec` / `codex e` (also through codex-deepseek, which calls `codex`) with
+# `-s/--sandbox workspace-write`, `-c/--config sandbox_mode=workspace-write`, `--approve-for-me`
+# (runs in workspace-write) or `--full-auto`. Everything else passes straight through: the TUI,
+# `codex sandbox`, app-server, read-only reviewers, help. It reads argv after the shell has parsed
+# it, so quoting, heredocs, `bash -c`, eval and wrappers make no difference.
+#
+# Deliberate use, for a worker that never opens a browser: `ZS_CODEX_SANDBOX_OK=1 codex exec ...`.
+# Residuals: the real binary by absolute path, a PATH without this directory, and sandbox settings
+# that come from a config profile. Log: ~/.config/zs-ops/codex-guard.log (time, decision, the flag,
+# cwd; never the arguments, which can hold prompts or tokens). Reversible: delete this file.
+REAL="${ZS_CODEX_REAL:-/opt/homebrew/bin/codex}"
+LOG="$HOME/.config/zs-ops/codex-guard.log"
+[ -x "$REAL" ] || { echo "codex guard: real codex not found at $REAL" >&2; exit 127; }
+
+_log() { { printf '%s %s %s cwd=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" "$PWD" >> "$LOG"; } 2>/dev/null; }
+
+# A -c/--config value that sets sandbox_mode to workspace-write, in any TOML spelling.
+_cfg() {
+  case "$1" in *sandbox_mode*) ;; *) return 1 ;; esac
+  n=$(printf '%s' "$1" | tr -d " \t\"'")
+  n=${n%%#*}
+  case "$n" in sandbox_mode=workspace-write|*.sandbox_mode=workspace-write) return 0 ;; esac
+  return 1
+}
+
+sub=""; hit=""; want=""; images=0; help=0
+for a in "$@"; do
+  if [ -n "$want" ]; then  # the value of the option before it
+    case "$want" in
+      s) [ "$a" = workspace-write ] && hit="-s workspace-write" ;;
+      c) _cfg "$a" && hit="-c sandbox_mode=workspace-write" ;;
+    esac
+    want=""; continue
+  fi
+  if [ "$images" = 1 ]; then  # -i/--image takes files until the next option, as clap does
+    case "$a" in -*) images=0 ;; *) continue ;; esac
+  fi
+  case "$a" in
+    --) break ;;
+    -h|--help|-V|--version) help=1 ;;
+    -s|--sandbox) want=s ;;
+    -c|--config) want=c ;;
+    -i|--image) want=v; images=1 ;;
+    --sandbox=*) [ "${a#*=}" = workspace-write ] && hit="--sandbox=workspace-write" ;;
+    --config=*) _cfg "${a#*=}" && hit="--config sandbox_mode=workspace-write" ;;
+    --approve-for-me|--full-auto) hit="$a" ;;
+    --enable|--disable|--remote|--remote-auth-token-env|--env|--model|--local-provider|--profile|\
+    --cd|--add-dir|--ask-for-approval|--thread-source|--cyber-access-program|--output-schema|\
+    --color|--output-last-message|-m|-p|-C|-a|-o) want=v ;;
+    --*) ;;
+    -s*) v=${a#-s}; [ "${v#=}" = workspace-write ] && hit="-s workspace-write" ;;
+    -c*) v=${a#-c}; _cfg "${v#=}" && hit="-c sandbox_mode=workspace-write" ;;
+    -*) ;;
+    *) [ -z "$sub" ] && sub="$a" ;;
+  esac
+done
+
+case "$sub" in exec|e) ;; *) exec "$REAL" "$@" ;; esac
+[ -n "$hit" ] && [ "$help" = 0 ] || exec "$REAL" "$@"
+if [ "${ZS_CODEX_SANDBOX_OK:-}" = 1 ]; then
+  _log ALLOW-OVERRIDE "$hit"
+  exec "$REAL" "$@"
+fi
+_log DENY "$hit"
+cat >&2 <<EOF
+BLOCKED by the codex guard: \`codex exec\` with $hit runs the worker in the workspace-write sandbox.
+On macOS that sandbox kills every browser the worker starts (Playwright, agent-browser, HyperFrames,
+Chrome die with "bootstrap_check_in ... MachPortRendezvousServer: Permission denied"), which is what
+leaves the "Playwright quit unexpectedly" reports, and the worker can't check its own UI work.
+Drop the flag (~/.codex/config.toml defaults to danger-full-access) or pass -s danger-full-access,
+and scope the worker in its brief instead. Only if this worker never opens a browser, rerun as
+ZS_CODEX_SANDBOX_OK=1 codex exec ... and say in its brief: no browser launches; if a launch fails
+with MachPortRendezvous Permission denied, stop and report it. Run the browser checks yourself.
+EOF
+exit 3
