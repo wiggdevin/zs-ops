@@ -1,0 +1,122 @@
+#!/bin/sh
+# ZS codex-guard: PATH shadow for the Codex CLI that refuses `codex exec` in the workspace-write sandbox.
+#
+# Why. On macOS, Codex's workspace-write sandbox is Seatbelt, and every child process inherits it.
+# Seatbelt denies the Mach lookups a browser needs at startup, so every Playwright, agent-browser,
+# HyperFrames or Chrome launch inside such a worker dies at once: Chromium with FATAL
+# `bootstrap_check_in org.chromium.Chromium.MachPortRendezvousServer.<pid>: Permission denied (1100)`
+# (SIGTRAP, openai/codex#21292), headed browsers and WebKit with SIGABRT in RegisterApplication.
+# Each leaves a "quit unexpectedly" report. On 2026-12-22/23, orchestrators that dispatched UI
+# workers with `-s workspace-write` produced 14 such sessions, about 40 crash reports and no browser
+# check. ~/.codex/config.toml already defaults to danger-full-access.
+#
+# What it refuses: `codex exec` / `codex e` (also through codex-deepseek, which calls `codex`) whose
+# effective sandbox is workspace-write, worked out as Codex 0.179 does: a selector (`-s/--sandbox`,
+# `--approve-for-me`/`--not-so-yolo`, `--yolo`/`--dangerously-bypass-approvals-and-sandbox`, the last
+# winning over -s) beats `-c sandbox_mode=...`, and exec inherits the root selector only when it
+# names none of its own. Everything else passes
+# straight through: the TUI, `codex sandbox`, `codex review`, app-server, read-only runs, help. It
+# reads argv after the shell has parsed it, so quoting, heredocs, `bash -c`, eval and wrappers make
+# no difference.
+#
+# Deliberate use, for a worker that never opens a browser: `ZS_CODEX_SANDBOX_OK=1 codex exec ...`.
+# Residuals: the real binary by absolute path, a PATH without this directory, sandbox settings from a
+# config profile, a repo's .codex/config.toml or default_permissions, TOML escapes in a -c value, and `codex exec resume` of a
+# session saved in workspace-write. Log: ~/.config/zs-ops/codex-guard.log (time, decision, mode,
+# cwd; never the arguments, which can hold prompts or tokens). Reversible: delete this file.
+REAL="${ZS_CODEX_REAL:-/opt/homebrew/bin/codex}"
+LOG="$HOME/.config/zs-ops/codex-guard.log"
+[ -f "$REAL" ] && [ -x "$REAL" ] || { echo "codex guard: real codex not found at $REAL" >&2; exit 127; }
+ok="${ZS_CODEX_SANDBOX_OK:-}"
+unset ZS_CODEX_SANDBOX_OK  # one launch only: the worker and its children never inherit it
+
+_log() { { printf '%s %s %s cwd=%s\n' "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" "$PWD" >> "$LOG"; } 2>/dev/null; }
+
+# The sandbox_mode a -c/--config value sets, into $cfg. Only the top-level key counts.
+_cfg() {
+  case "$1" in *sandbox_mode*=*) ;; *) return 0 ;; esac
+  k=$(printf '%s' "${1%%=*}" | LC_ALL=C /usr/bin/tr -d " \t\r\n\"'" 2>/dev/null)
+  [ "$k" = sandbox_mode ] || return 0
+  v=${1#*=}
+  v=$(printf '%s' "${v%%#*}" | LC_ALL=C /usr/bin/tr -d " \t\r\n\"'" 2>/dev/null)
+  cfg="$v"
+}
+
+# Record a sandbox selector at the current level. A bypass (--yolo) at a level wins over -s there.
+_sel() {
+  if [ "$lvl" = exec ]; then [ "$esel" = danger-full-access ] || esel="$1"
+  else [ "$rsel" = danger-full-access ] || rsel="$1"; fi
+}
+
+# Root subcommands of codex 0.179 other than exec: once one is chosen, nothing here concerns us.
+OTHER=" agents review login logout mcp plugin app-server remote-control app completion update doctor sandbox debug resume queue archive delete migrate-rollouts migrate-nfs-db unarchive fork exec-server features help "
+
+lvl=root; epos=0; help=0; want=""; images=0; cfg=""
+rsel=""; esel=""  # selector modes at root and on exec
+for a in "$@"; do
+  if [ -n "$want" ]; then  # the value of the option before it
+    case "$want" in
+      s) _sel "$a" ;;
+      c) _cfg "$a" ;;
+    esac
+    want=""; continue
+  fi
+  if [ "$images" = 1 ]; then  # a separated -i/--image takes files until the next option, as clap does
+    case "$a" in -?*) images=0 ;; *) continue ;; esac
+  fi
+  case "$a" in
+    --) break ;;
+    --help|--version|-h*|-V*) help=1 ;;
+    -s|--sandbox) want=s ;;
+    -c|--config) want=c ;;
+    -i|--image) want=v; images=1 ;;
+    --sandbox=*) _sel "${a#*=}" ;;
+    --config=*) _cfg "${a#*=}" ;;
+    --approve-for-me|--not-so-yolo) _sel workspace-write ;;
+    --dangerously-bypass-approvals-and-sandbox|--yolo) _sel danger-full-access ;;
+    --enable|--disable|--remote|--remote-auth-token-env|--env|--model|--local-provider|--profile|\
+    --cd|--add-dir|--ask-for-approval|--thread-source|--cyber-access-program|--output-schema|\
+    --color|--output-last-message|--base|--commit|--title|-m|-p|-C|-a|-o) want=v ;;
+    --*) ;;
+    -s?*) v=${a#-s}; _sel "${v#=}" ;;
+    -c?*) v=${a#-c}; _cfg "${v#=}" ;;
+    -*) ;;
+    *)
+      if [ "$lvl" = root ]; then
+        case "$a" in
+          exec|e) lvl="exec" ;;
+          *) case "$OTHER" in *" $a "*) exec "$REAL" "$@" ;; esac ;;  # another subcommand
+        esac
+      else
+        epos=$((epos + 1))  # exec's first word may be its own subcommand; later words are prompt
+        [ "$epos" = 1 ] && [ "$a" = help ] && help=1
+      fi ;;
+  esac
+done
+
+mode=""
+if [ "$lvl" = exec ]; then
+  if [ -n "$esel" ]; then mode="$esel"
+  elif [ -n "$rsel" ]; then mode="$rsel"
+  else mode="$cfg"; fi
+fi
+if [ "$help" = 1 ] || [ "$mode" != workspace-write ]; then
+  exec "$REAL" "$@"
+fi
+if [ "$ok" = 1 ]; then
+  _log ALLOW-OVERRIDE workspace-write
+  exec "$REAL" "$@"
+fi
+_log DENY workspace-write
+# shellcheck disable=SC2016  # the backticks are literal text
+printf '%s\n' \
+  'BLOCKED by the codex guard: this `codex exec` runs the worker in the workspace-write sandbox' \
+  '(-s workspace-write, -c sandbox_mode=workspace-write or --approve-for-me). On macOS that sandbox' \
+  'kills every browser the worker starts (Playwright, agent-browser, HyperFrames, Chrome die with' \
+  '"bootstrap_check_in ... MachPortRendezvousServer: Permission denied"), which is what leaves the' \
+  '"Playwright quit unexpectedly" reports, and the worker cannot check its own UI work.' \
+  'Drop the flag (~/.codex/config.toml defaults to danger-full-access) or pass -s danger-full-access,' \
+  'and scope the worker in its brief instead. Only if this worker never opens a browser, rerun as' \
+  'ZS_CODEX_SANDBOX_OK=1 codex exec ... and say in its brief: no browser launches; if a launch fails' \
+  'with MachPortRendezvous Permission denied, stop and report it. Run the browser checks yourself.' >&2
+exit 3
