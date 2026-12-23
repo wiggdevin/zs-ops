@@ -6,7 +6,6 @@ neither (plain text that never calls codex). Portable: Python 3.9+, no real code
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
@@ -20,7 +19,6 @@ BLOCKED = [
     "codex exec -sworkspace-write x",
     "codex exec -s=workspace-write x",
     "codex e -s workspace-write x",
-    "codex exec --full-auto x",
     "codex exec --approve-for-me x",
     "codex --approve-for-me exec x",
     "codex -c sandbox_mode=workspace-write exec x",
@@ -28,15 +26,24 @@ BLOCKED = [
     "codex exec --config=sandbox_mode=workspace-write x",
     "codex exec -csandbox_mode=workspace-write x",
     "codex exec -c 'sandbox_mode = \"workspace-write\" # worker profile' x",
-    "codex exec -c 'profiles.ui.sandbox_mode=workspace-write' x",
-    "codex exec -s workspace-write -c sandbox_mode=read-only x",  # -s wins in codex; any signal denies
+    "codex exec -c sandbox_mode=read-only -s workspace-write x",  # -s wins over -c in codex
+    "codex exec -s read-only -s workspace-write x",  # the last -s wins
+    "codex -s read-only exec --approve-for-me x",
+    "codex exec --not-so-yolo x",
+    "codex -s workspace-write foo exec x",  # clap binds foo to the root prompt and still runs exec
+    "codex --image=a.png b.png -s workspace-write exec x",
+    "codex -ia.png b.png -s workspace-write exec x",
+    "codex exec --config sandbox_mode=workspace-write x",
+    "codex exec -c=sandbox_mode=workspace-write x",
+    "codex exec -c 'sandbox_mode=\"workspace-write\"' x",
     "codex exec -s workspace-write -- review",
     "codex exec -s workspace-write review",
     "codex exec 'the prompt' -s workspace-write",
     "codex --image a.png b.png -s workspace-write exec x",
     "codex --remote ws://127.0.0.1:1 exec -s workspace-write x",
     "codex exec --thread-source review -s workspace-write x",
-    "codex exec -s workspace-write -o -s-out.md x",
+    "codex exec -s workspace-write -o out.md x",
+    "codex exec -s workspace-write -- --help",  # after --, --help is the prompt
     "codex exec -m gpt-6.3-astra -c model_reasoning_effort=high -C . -s workspace-write -o a.md - < /dev/null",
     "env -u FOO codex exec -s workspace-write x",
     "nice -n 10 codex exec -s workspace-write x",
@@ -66,7 +73,21 @@ RAN = [
     "codex exec -s workspace-write --help",
     "codex exec -- --full-auto",
     "codex exec -- -s workspace-write",
-    "codex exec -o -s-out.md x",
+    "codex exec -o -s x",  # -s is the value of -o here
+    "codex exec --full-auto x",  # removed in 0.179: codex itself rejects it
+    "codex exec -c sandbox_mode=workspace-write -s read-only x",
+    "codex exec -c sandbox_mode=workspace-write -c sandbox_mode=read-only x",
+    "codex --approve-for-me exec -s read-only x",
+    "codex exec -s workspace-write --yolo x",
+    "codex exec -s workspace-write --dangerously-bypass-approvals-and-sandbox x",
+    "codex exec -s workspace-write -c sandbox_mode=danger-full-access -s danger-full-access x",
+    "codex exec -s workspace-write help",
+    "codex exec -s workspace-write -hV",
+    "codex exec -s read-only -c mcp_servers.b.env.sandbox_mode=workspace-write x",
+    "codex exec -c 'developer_instructions=\"avoid profiles.ui.sandbox_mode=workspace-write\"' x",
+    "codex exec -c 'profiles.ui.sandbox_mode=workspace-write' x",  # residual: profile keys
+    "codex -s workspace-write review --base main",  # reviewers: not exec
+    "codex",
     "codex -i a.png exec -s workspace-write x",  # clap reads exec as a second image: no exec runs
     "codex app-server",
     "codex --version",
@@ -89,7 +110,8 @@ def setup():
     stub_bin = root / "bin"
     stub_bin.mkdir()
     real = root / "real-codex"
-    real.write_text('#!/bin/sh\necho ran >> "$HOME/ran"\n')
+    real.write_text('#!/bin/sh\necho ran >> "$HOME/ran"\nfor a in "$@"; do printf "[%s]" "$a"; done > "$HOME/argv"\n'
+                    'cat > "$HOME/stdin"\nprintf "%s" "${ZS_CODEX_SANDBOX_OK-unset}" > "$HOME/okvar"\nexit 7\n')
     real.chmod(0o755)
     deep = stub_bin / "codex-deepseek"  # like ~/bin/codex-deepseek: calls `codex` through PATH
     deep.write_text('#!/bin/sh\nexec codex --profile deepseek-v4-flash "$@"\n')
@@ -109,7 +131,7 @@ def outcome(shell, command):
     try:
         if shell != "bash" and "$'" in command:
             return None
-        r = subprocess.run([shell, "-c", command], cwd=str(root), env=env, capture_output=True, text=True, timeout=20)
+        r = subprocess.run([shell, "-c", command], cwd=str(root), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
         ran = (home / "ran").exists()
         log = home / ".config/zs-ops/codex-guard.log"
         denied = log.exists() and " DENY " in log.read_text()
@@ -149,22 +171,65 @@ def test_bash_ansi_c_quoting():
         return
     assert outcome("bash", "codex exec -c $'sandbox_mode\\t=\\tworkspace-write' x") == "blocked"
     assert outcome("bash", "printf '%s\\n' $'don\\'t; codex exec -s workspace-write x'") == "none"
+    assert outcome("bash", "codex exec -c $'sandbox_mode=\"workspace-write\"\\r' x") == "blocked"
 
 
 def test_exit_code_and_log_hold_no_arguments():
     root, home, env = setup()
     try:
         r = subprocess.run(["sh", "-c", "codex exec -s workspace-write 'SECRET_PROMPT' TOKEN=abc"],
-                           cwd=str(root), env=env, capture_output=True, text=True)
+                           cwd=str(root), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
         assert r.returncode == 3, r
         assert "BLOCKED by the codex guard" in r.stderr and "ZS_CODEX_SANDBOX_OK=1" in r.stderr, r.stderr
         log = (home / ".config/zs-ops/codex-guard.log").read_text()
-        assert " DENY -s workspace-write cwd=" in log, log
+        assert " DENY workspace-write cwd=" in log, log
         assert "SECRET_PROMPT" not in log and "TOKEN" not in log, log
         env["ZS_CODEX_SANDBOX_OK"] = "1"
-        r = subprocess.run(["sh", "-c", "codex exec -s workspace-write x"], cwd=str(root), env=env)
-        assert r.returncode == 0 and (home / "ran").exists()
+        r = subprocess.run(["sh", "-c", "codex exec -s workspace-write x"], cwd=str(root), env=env, stdin=subprocess.DEVNULL)
+        assert r.returncode == 7 and (home / "ran").exists()
         assert "ALLOW-OVERRIDE" in (home / ".config/zs-ops/codex-guard.log").read_text()
+    finally:
+        shutil.rmtree(str(root), ignore_errors=True)
+
+
+def test_pass_through_keeps_argv_stdin_and_exit_code():
+    shells = SHELLS + (["dash"] if shutil.which("dash") else [])
+    for shell in shells:  # also the guard itself under dash: run it as `dash guard ...`
+        root, home, env = setup()
+        try:
+            args = ["exec", "-s", "read-only", "", "two words", "line\nbreak", "*", "--", "-x"]
+            r = subprocess.run([shell, str(GUARDS / "codex")] + args, cwd=str(root), env=env,
+                               input="brief body\n", capture_output=True, text=True)
+            assert r.returncode == 7, (shell, r)
+            assert r.stderr == "", (shell, r.stderr)
+            assert (home / "argv").read_text() == "".join("[%s]" % a for a in args), shell
+            assert (home / "stdin").read_text() == "brief body\n", shell
+            r = subprocess.run([shell, str(GUARDS / "codex"), "exec", "-s", "workspace-write", "x"],
+                               cwd=str(root), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            assert r.returncode == 3 and "BLOCKED by the codex guard" in r.stderr, (shell, r)
+        finally:
+            shutil.rmtree(str(root), ignore_errors=True)
+
+
+def test_override_is_one_shot():
+    root, home, env = setup()
+    try:
+        env["ZS_CODEX_SANDBOX_OK"] = "1"
+        r = subprocess.run(["sh", "-c", "codex exec -s workspace-write x"], cwd=str(root), env=env, stdin=subprocess.DEVNULL)
+        assert r.returncode == 7 and (home / "okvar").read_text() == "unset"
+    finally:
+        shutil.rmtree(str(root), ignore_errors=True)
+
+
+def test_no_log_dir_and_no_tr_on_path():
+    root, home, env = setup()
+    try:
+        shutil.rmtree(str(home / ".config"))
+        env["PATH"] = str(GUARDS)  # no tr, no date: the guard must still decide and stay quiet
+        r = subprocess.run(["/bin/sh", "-c", "codex exec -c sandbox_mode=workspace-write x"],
+                           cwd=str(root), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        assert r.returncode == 3 and "BLOCKED by the codex guard" in r.stderr, r
+        assert "not found" not in r.stderr, r.stderr
     finally:
         shutil.rmtree(str(root), ignore_errors=True)
 
@@ -173,8 +238,11 @@ def test_missing_real_binary():
     root, home, env = setup()
     try:
         env["ZS_CODEX_REAL"] = str(root / "nope")
-        r = subprocess.run(["sh", "-c", "codex exec x"], cwd=str(root), env=env, capture_output=True, text=True)
+        r = subprocess.run(["sh", "-c", "codex exec x"], cwd=str(root), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
         assert r.returncode == 127 and "real codex not found" in r.stderr
+        env["ZS_CODEX_REAL"] = str(root)  # a directory is not the binary
+        r = subprocess.run(["sh", "-c", "codex exec x"], cwd=str(root), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        assert r.returncode == 127, r
     finally:
         shutil.rmtree(str(root), ignore_errors=True)
 
@@ -184,4 +252,3 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("ok", name)
-    sys.exit(0)

@@ -18,7 +18,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Shell syntax
-        run: for f in *.sh lib/*.sh tests/*.sh; do bash -n "$f" && echo "ok $f"; done
+        run: for f in *.sh lib/*.sh tests/*.sh; do bash -n "$f" && echo "ok $f"; done; for f in path-guards/*; do sh -n "$f" && echo "ok $f"; done
       - name: Python syntax
         run: python -m py_compile *.py org/*.py
       - name: JSON config
